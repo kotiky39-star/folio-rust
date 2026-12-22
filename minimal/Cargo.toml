@@ -1,0 +1,10 @@
+[package]
+name = "svecha-minimal"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+slint = { version = "=1.9.2", default-features = false, features = ["std", "backend-android-activity-06", "renderer-femtovg"] }
+[build-dependencies]
+slint-build = "=1.9.2"

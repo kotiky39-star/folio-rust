@@ -1,0 +1,168 @@
+import { ScrollView } from "std-widgets.slint";
+
+export struct BookItem {
+    title: string,
+    author: string,
+    meta: string,
+    cover: image,
+    progress: float,
+}
+
+component BookCard inherits Rectangle {
+    in property <BookItem> book;
+    callback clicked;
+    background: transparent;
+    VerticalLayout {
+        spacing: 5px;
+        Image {
+            source: book.cover;
+            width: 100%;
+            height: 150px;
+            image-fit: cover;
+        }
+        Rectangle {
+            height: 3px;
+            background: #2c2c2c;
+            Rectangle {
+                x: 0; width: parent.width * book.progress; height: 100%;
+                background: #ffffff;
+            }
+        }
+        Text { text: book.title; color: #f2f2f2; font-size: 13px; font-weight: 700; overflow: elide; }
+        Text { text: book.author; color: #9a9a9a; font-size: 11px; overflow: elide; }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+export component AppWindow inherits Window {
+    title: "Свеча";
+    background: #0a0a0a;
+    in property <[BookItem]> continue-books;
+    in property <[BookItem]> day-books;
+    in property <[BookItem]> catalog-books;
+    in-out property <int> tab: 0;
+    in-out property <bool> reading: false;
+    in property <string> reader-title;
+    in property <string> reader-text;
+    callback open-book(int, int); // section, index
+    callback close-reader();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // compact header
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 38px; height: 38px; border-radius: 12px; background: #f2f2f2;
+                Text { text: "С"; color: #0a0a0a; font-size: 20px; font-weight: 800;
+                       horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Text { text: "Свеча"; color: #f2f2f2; font-size: 22px; font-weight: 800;
+                   vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: "Rust"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+        }
+
+        if root.reading: VerticalLayout {
+            spacing: 10px;
+            HorizontalLayout {
+                Text { text: "‹ Назад"; color: #f2f2f2; font-size: 15px;
+                    TouchArea { clicked => { root.close-reader(); } } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text { text: root.reader-title; color: #f2f2f2; font-size: 20px; font-weight: 800; wrap: word-wrap; }
+            ScrollView {
+                vertical-stretch: 1;
+                Text { text: root.reader-text; color: #e8e8e8; font-size: 16px; wrap: word-wrap; }
+            }
+        }
+
+        if !root.reading && root.tab == 0: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 12px;
+                Text { text: "Добрый вечер"; color: #f2f2f2; font-size: 24px; font-weight: 800; }
+                Text { text: "15 книг классики офлайн · Rust + Slint"; color: #9a9a9a; font-size: 13px; }
+                Text { text: "ПРОДОЛЖИТЬ"; color: #bdbdbd; font-size: 11px; letter-spacing: 2px; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    for book[i] in root.continue-books: BookCard {
+                        book: book; horizontal-stretch: 1;
+                        clicked => { root.open-book(0, i); }
+                    }
+                }
+                Text { text: "КНИГА ДНЯ"; color: #bdbdbd; font-size: 11px; letter-spacing: 2px; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    for book[i] in root.day-books: BookCard {
+                        book: book; horizontal-stretch: 1;
+                        clicked => { root.open-book(1, i); }
+                    }
+                }
+            }
+        }
+
+        if !root.reading && root.tab == 1: VerticalLayout {
+            spacing: 8px;
+            Text { text: "Каталог"; color: #f2f2f2; font-size: 26px; font-weight: 800; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 4px;
+                    for book[i] in root.catalog-books: Rectangle {
+                        height: 68px;
+                        HorizontalLayout {
+                            spacing: 10px; padding: 6px;
+                            Image { source: book.cover; width: 38px; height: 56px; image-fit: cover; }
+                            VerticalLayout {
+                                alignment: center;
+                                Text { text: book.title; color: #f2f2f2; font-size: 15px; font-weight: 700; overflow: elide; }
+                                Text { text: book.meta; color: #9a9a9a; font-size: 12px; overflow: elide; }
+                            }
+                        }
+                        TouchArea { clicked => { root.open-book(2, i); } }
+                    }
+                }
+            }
+        }
+
+        if !root.reading && root.tab == 2: VerticalLayout {
+            Text { text: "Закладки"; color: #f2f2f2; font-size: 26px; font-weight: 800; }
+            Text { text: "Закладок пока нет. Они появятся в следующей партии переноса вместе с облаком.";
+                   color: #9a9a9a; font-size: 14px; wrap: word-wrap; }
+            Rectangle { vertical-stretch: 1; }
+        }
+
+        if !root.reading && root.tab == 3: VerticalLayout {
+            spacing: 10px;
+            Text { text: "Настройки"; color: #f2f2f2; font-size: 26px; font-weight: 800; }
+            for label in ["Вид — тема, шрифт, поля", "Аккаунт и облако — Supabase, тот же аккаунт",
+                          "Обновления", "Данные — резервная копия"]: Rectangle {
+                height: 58px; border-radius: 16px; background: #151515;
+                border-width: 1px; border-color: #333333;
+                Text { text: label; color: #f2f2f2; font-size: 14px; x: 14px;
+                       vertical-alignment: center; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+
+        // bottom navigation
+        Rectangle {
+            height: 62px; border-radius: 24px; background: #1b1b1b;
+            border-width: 1px; border-color: #333333;
+            HorizontalLayout {
+                padding: 5px; spacing: 4px;
+                for label[i] in ["Полка", "Каталог", "Закладки", "Настройки"]: Rectangle {
+                    horizontal-stretch: 1; border-radius: 18px;
+                    background: root.tab == i ? #f2f2f2 : transparent;
+                    Text { text: label; font-size: 12px; font-weight: 700;
+                           color: root.tab == i ? #0a0a0a : #9a9a9a;
+                           horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.tab = i; root.reading = false; } }
+                }
+            }
+        }
+    }
+}
