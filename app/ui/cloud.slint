@@ -1,0 +1,27 @@
+import {Button, LineEdit, ScrollView} from "std-widgets.slint";
+export component CloudPanel inherits ScrollView {
+    in property <string> info; in property <bool> available; in property <bool> busy;
+    in property <bool> signed; in property <bool> reviewed; in property <color> ink;
+    callback login(string,string,bool);callback act(int);callback back();
+    VerticalLayout {spacing:6px;
+        Text{text:"Аккаунт Свечи";font-weight:700;font-size:20px;color:root.ink;}
+        Text{text:"Синхронизация только вручную. В облако отправляются позиции чтения, закладки, цитаты, коллекции, статистика и настройки, но не тексты книг. Сеанс хранится до выхода из приложения.";wrap:word-wrap;color:root.ink;}
+        Text{text:root.info;wrap:word-wrap;color:root.ink;}
+        if !root.signed && root.available:VerticalLayout {
+            email:=LineEdit{placeholder-text:"Электронная почта";}
+            pass:=LineEdit{placeholder-text:"Пароль";input-type:password;}
+            HorizontalLayout{Button{text:"Войти";enabled:!root.busy && pass.text!="";clicked=>{root.login(email.text,pass.text,false);pass.text="";}}
+                Button{text:"Регистрация";enabled:!root.busy && pass.text!="";clicked=>{root.login(email.text,pass.text,true);pass.text="";}}}
+        }
+        if root.signed:VerticalLayout {
+            Button{text:"Посмотреть состояние облака";enabled:!root.busy;clicked=>{root.act(0);}}
+            if root.reviewed:Text{text:"Объединение сохраняет локальные настройки и записи с обоих устройств. Удаления с другого устройства не распространяются.";wrap:word-wrap;color:root.ink;}
+            Button{text:"Объединить на телефоне";enabled:root.reviewed&&!root.busy;clicked=>{root.act(1);}}
+            Button{text:"Отправить объединение в облако";enabled:root.reviewed&&!root.busy;clicked=>{root.act(2);}}
+            Button{text:"Забыть сеанс на телефоне";enabled:!root.busy;clicked=>{root.act(3);}}
+        }
+        Button{text:"Вернуть локальную копию до объединения…";enabled:!root.busy;clicked=>{confirm.visible=true;}}
+        confirm:=Button{visible:false;text:"Подтверждаю восстановление";clicked=>{root.act(4);self.visible=false;}}
+        Button{text:"Назад";clicked=>{root.back();}}
+    }
+}

@@ -1,0 +1,2 @@
+<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2020.12345</id><title> Example
+   Article </title><published>2021-10-10T00:00:00Z</published><author><name>Test Author</name></author><link href="http://arxiv.org/pdf/2020.12345" type="application/pdf"/></entry></feed>

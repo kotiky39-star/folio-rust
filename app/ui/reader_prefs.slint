@@ -1,0 +1,30 @@
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+
+export component ReaderPrefs inherits ScrollView {
+    in property <color> ink;
+    in property <bool> flow;
+    in property <int> face;
+    in property <int> warmth;
+    in property <int> sleep-minutes;
+    in property <bool> reader;
+    callback style(bool,int,int);
+    callback sleep(int);
+    callback enter-focus();
+    callback close();
+    VerticalLayout {
+        spacing: 7px;
+        Text {text:"Вид страницы";color:root.ink;font-size:20px;font-weight:700;}
+        Text {text:"Как листать";color:root.ink;}
+        ComboBox {model:["Страницы","Прокрутка всей главы"];current-index:root.flow?1:0;selected(v)=>{root.style(self.current-index==1,root.face,root.warmth);}}
+        Text {text:"Шрифт";color:root.ink;}
+        ComboBox {model:["Антиква","Гротеск","Моноширинный","Крупный"];current-index:root.face;selected(v)=>{root.style(root.flow,self.current-index,root.warmth);}}
+        Text{text:"Тёплый фильтр · "+root.warmth+"%";color:root.ink;}
+        HorizontalLayout{Button{text:"Холоднее";enabled:root.warmth>0;clicked=>{root.style(root.flow,root.face,max(0,root.warmth - 5));}}
+            Button{text:"Теплее";enabled:root.warmth<45;clicked=>{root.style(root.flow,root.face,min(45,root.warmth + 5));}}}
+        if root.reader: Button{text:"Читать без панелей"; clicked=>{root.enter-focus();}}
+        if root.reader: Text{text:root.sleep-minutes==0?"Таймер сна выключен":"Таймер установлен: "+root.sleep-minutes+" мин";color:root.ink;}
+        if root.reader: HorizontalLayout{for duration in [15,30,60]: Button{text:duration+" мин";clicked=>{root.sleep(duration);}}}
+        if root.reader && root.sleep-minutes>0: Button{text:"Отменить таймер";clicked=>{root.sleep(0);}}
+        Button{text:"Назад";clicked=>{root.close();}}
+    }
+}

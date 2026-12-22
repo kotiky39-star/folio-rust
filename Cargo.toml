@@ -1,3 +1,6 @@
 [workspace]
-members = ["app"]
+members = ["app", "reader-core", "catalog", "cloud"]
 resolver = "2"
+
+[patch.crates-io]
+i-slint-backend-android-activity = { path = "vendor/i-slint-backend-android-activity" }
