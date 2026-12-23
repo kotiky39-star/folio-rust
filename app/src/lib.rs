@@ -621,7 +621,7 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
             let Some(u) = weak.upgrade() else {
                 return false;
             };
-            if !study_ui::active() || u.get_section() != 4 || u.get_panel() != 0 {
+            if !study_ui::active() || !reader_prefs::owns_page_keys(&u) {
                 return false;
             }
             let Ok(a) = app.try_borrow() else {
@@ -1087,13 +1087,16 @@ mod frame_tests {
         let dir = std::env::temp_dir().join(format!("folio-frame-{}", std::process::id()));
         let u = make_window(Some(dir.join("state.json")));
         u.show().unwrap();
-        u.window().set_size(slint::PhysicalSize::new(393, 800));
+        let dims = std::env::var("FOLIO_FRAME_SIZE").unwrap_or_else(|_| "393x800".into());
+        let (w,h) = dims.split_once('x').unwrap();
+        let size = (w.parse::<u32>().unwrap(),h.parse::<u32>().unwrap());
+        u.window().set_size(slint::PhysicalSize::new(size.0, size.1));
         let frame = |name: &str| {
             i_slint_backend_testing::mock_elapsed_time(
                 std::time::Duration::from_millis(400));
             slint::platform::update_timers_and_animations();
             let img = u.window().take_snapshot().unwrap();
-            assert_eq!((img.width(), img.height()), (393, 800));
+            assert_eq!((img.width(), img.height()), size);
             if let Some(dir) = std::env::var_os("FOLIO_FRAME_DIR") {
                 let path = PathBuf::from(dir);
                 std::fs::create_dir_all(&path).unwrap();
@@ -1117,10 +1120,26 @@ mod frame_tests {
                 .map(|p| [p.r, p.g, p.b])
                 .collect::<Vec<_>>()
         };
-        frame("onboarding");
-        u.invoke_onboard_done(1);
+        let tap = |x: f32, y: f32| {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = slint::LogicalPosition::new(x, y);
+            u.window().dispatch_event(WindowEvent::PointerPressed { button: PointerEventButton::Left, position });
+            u.window().dispatch_event(WindowEvent::PointerReleased { button: PointerEventButton::Left, position });
+        };
+        // The pale primary CTA is the only wide, solid light region on the welcome screen.
+        let welcome = frame("onboarding");
+        let primary_rows: Vec<usize> = welcome.chunks_exact(size.0 as usize).enumerate()
+            .filter(|(_, row)| row.iter().filter(|p| p[0] > 170 && p[1] > 170 && p[2] > 160).count() * 2 > row.len())
+            .map(|(y, _)| y).collect();
+        assert!(primary_rows.len() >= 24, "no visible welcome CTA: {size:?}");
+        let catalog_y = *primary_rows.last().unwrap() as f32 + 32.;
+        assert!(catalog_y < size.1 as f32, "second welcome action is offscreen");
+        tap(size.0 as f32 * 0.75, catalog_y);
+        assert!(!u.get_onboard() && u.get_section() == 1, "welcome catalog button was not actionable");
         u.invoke_nav(0);
         frame("shelf");
+        tap(size.0 as f32 * 0.4, size.1 as f32 - 40.);
+        assert_eq!(u.get_section(), 1, "shelf tab bar clipped or intercepted input at {size:?}");
         u.invoke_nav(2);
         frame("marks");
         u.invoke_show_study(5);
@@ -1138,7 +1157,11 @@ mod frame_tests {
         frame("reader-prefs");
         u.set_panel(0);
         u.invoke_nav(1);
+        u.set_grid_view(false);
         let a = frame("catalog");
+        u.set_grid_view(true);
+        frame("grid");
+        u.set_grid_view(false);
         u.set_panel(12);
         u.set_online_busy(true);
         frame("loading");
@@ -1154,6 +1177,11 @@ mod frame_tests {
         u.invoke_pick(0);
         u.invoke_card_read();
         let b = frame("reader");
+        let page_before = u.get_page_label();
+        assert!(u.get_can_next());
+        tap(size.0 as f32 - 50., size.1 as f32 - 32.);
+        assert_ne!(u.get_page_label(), page_before, "next page not reachable at {size:?}");
+        u.invoke_turn(false);
         u.set_panel(20);
         frame("chapters");
         u.set_panel(0);
@@ -1168,6 +1196,16 @@ mod frame_tests {
         u.invoke_open_continue();
         let c = frame("reader-light");
         assert!(b.iter().zip(c).filter(|(l, r)| *l != r).count() > 20000);
+        u.invoke_nav(3);
+        u.invoke_prefs(36, 1, true, 16);
+        u.invoke_nav(0);
+        u.invoke_open_continue();
+        u.set_title_text("Очень длинное название книги, которое не должно сдвигать навигацию и обложки".into());
+        assert_eq!(u.get_font_size_px(), 36);
+        frame("reader-large-long-title");
+        let large_before = u.get_page_label();
+        tap(size.0 as f32 - 50., size.1 as f32 - 32.);
+        assert_ne!(u.get_page_label(), large_before, "36px reader next action not reachable");
         u.hide().unwrap();
         drop(u);
         std::fs::remove_dir_all(dir).unwrap();

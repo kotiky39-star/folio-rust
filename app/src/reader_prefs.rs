@@ -85,7 +85,13 @@ fn remember(a: &mut App, u: &AppWindow, f: f32) {
     u.set_marked(mark.is_some());
     u.set_note(mark.map(|m| m.note.as_str()).unwrap_or_default().into());
 }
+/// The same owner check is used for hardware volume keys, keyboard shortcuts
+/// and callbacks; translated text is a view, not a cursor into the original.
+pub(super) fn owns_page_keys(u: &AppWindow) -> bool {
+    u.get_section() == 4 && u.get_panel() == 0 && !u.get_translated() && !u.get_onboard()
+}
 pub(super) fn turn(a: &mut App, u: &AppWindow, next: bool) {
+    if !owns_page_keys(u) { return; }
     if u.get_flow() {
         let ratio = u.get_flow_ratio();
         if u.get_flow_has_range() && ((next && ratio < 0.99999) || (!next && ratio > 0.00001)) {
@@ -348,12 +354,38 @@ mod tests {
     use super::*;
     use slint::Model;
     #[test]
+    fn translated_view_and_reader_panels_never_turn_the_original_page() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = std::env::temp_dir().join(format!("folio-turn-owner-{}", std::process::id()));
+        let u = make_window(Some(dir.join("state.json")));
+        u.invoke_onboard_done(1);
+        u.invoke_filter("Алиса".into(), 0, 1);
+        u.invoke_pick(0);
+        u.invoke_card_read();
+        let page = u.get_page_label();
+        assert!(u.get_can_next());
+        u.set_translated(true);
+        u.invoke_turn(true);
+        assert_eq!(u.get_page_label(), page, "translation must not page the underlying reader");
+        u.set_translated(false);
+        u.set_panel(20);
+        u.invoke_turn(true);
+        assert_eq!(u.get_page_label(), page, "reading panels do not own page keys");
+        u.set_panel(0);
+        u.invoke_turn(true);
+        assert_ne!(u.get_page_label(), page);
+        drop(u);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn chapter_flow_mode_restores_resumes_and_sleep_timer_can_cancel() {
         i_slint_backend_testing::init_no_event_loop();
         let dir =
             std::env::temp_dir().join(format!("folio-prefs-lifecycle-{}", std::process::id()));
         let path = dir.join("state.json");
         let u = make_window(Some(path.clone()));
+        u.invoke_onboard_done(1);
         u.invoke_nav(1);
         u.invoke_filter("Алиса".into(), 0, 1);
         u.invoke_pick(0);

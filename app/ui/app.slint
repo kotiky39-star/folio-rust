@@ -64,8 +64,44 @@ component Paper inherits Rectangle {
     Rectangle { background: #eeb76e; opacity: root.warmth / 100.0; }
 }
 
+component BookLine inherits Rectangle {
+    in property <BookItem> book;
+    callback chosen();
+    height: 88px; background: transparent;
+    HorizontalLayout { padding: 8px; spacing: 16px;
+        Rectangle { width: 48px; height: 72px; border-radius: 6px;
+            clip: true;
+            Image { source: root.book.cover; image-fit: cover;
+                width: parent.width; height: parent.height; } }
+        VerticalLayout { alignment: center; spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.book.title; color: Ui.ink; font-weight: 650;
+                overflow: elide; }
+            Text { text: root.book.meta; color: Ui.soft; font-size: 12px;
+                overflow: elide; }
+            if root.book.progress > 0: HorizontalLayout { spacing: 8px;
+                ProgBar { pct: root.book.progress; width: 110px; y: 4px; }
+                Text { text: root.book.progress + "%"; font-size: 11px;
+                    color: Ui.warm-ink; }
+            }
+        }
+        VerticalLayout { alignment: center;
+            Icon { kind: 15; tint: Ui.faint; } }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px;
+        background: Ui.line; }
+    accessible-role: button; accessible-label: root.book.title;
+    accessible-action-default => { root.chosen(); }
+    TouchArea { clicked => { root.chosen(); } }
+}
+
 export component AppWindow inherits Window {
     title: "Folio"; preferred-width: 410px; preferred-height: 740px;
+    property <bool> short-screen: root.height < 500px;
+    property <bool> compact-filters: false;
+    property <bool> compact-reader-tools: false;
+    property <bool> show-reader-tools: !root.focus-reading && (!root.short-screen || root.compact-reader-tools);
+    property <length> grid-cover-width: clamp((root.width - 92px) / 3, 32px, 104px);
     in property <int> origin-tab; in property <bool> volume-pages;
     callback volume-toggle(bool);
     in property <bool> flow;
@@ -238,7 +274,7 @@ export component AppWindow inherits Window {
                 if root.section == 4 { root.nav(root.origin-tab); return accept; }
                 if root.section != 0 { root.nav(0); return accept; }
             }
-            if root.section == 4 && root.panel == 0 {
+            if root.section == 4 && root.panel == 0 && !root.translated && !root.onboard {
                 if e.text == Key.RightArrow || e.text == Key.PageDown {
                     root.turn(true); return accept; }
                 if e.text == Key.LeftArrow || e.text == Key.PageUp {
@@ -254,7 +290,7 @@ export component AppWindow inherits Window {
     if root.theme-idx == 0 && root.section == 0 && root.panel == 0: Image {
         source: @image-url("halftone.png"); image-fit: cover;
         x: -8px + 3px * sin(root.wave * 1deg); y: 0;
-        width: parent.width + 16px; height: 300px; opacity: 0.55; }
+        width: parent.width + 16px; height: 300px; opacity: root.short-screen ? 0.18 : 0.55; }
     // Сцена растворяется в фон книзу и приглушена слева под заголовком и
     // сверху под статус-баром: кикер не тонет в точках, окно не спорит.
     if root.theme-idx == 0 && root.section == 0 && root.panel == 0: Rectangle {
@@ -264,12 +300,12 @@ export component AppWindow inherits Window {
     if root.theme-idx == 0 && root.section == 0 && root.panel == 0: Rectangle {
         y: 0; height: 300px; width: parent.width * 0.78;
         background: @linear-gradient(90deg, #101011b3 0%, #10101100 100%); }
-    VerticalLayout {
+    VerticalLayout { x: 0; y: 0; width: root.width; height: root.height;
         padding-left: root.section == 4 ? root.edge * 1px : 24px;
         padding-right: root.section == 4 ? root.edge * 1px : 24px;
-        padding-top: root.theme-idx == 0 && root.section == 0
+        padding-top: root.short-screen ? 6px : root.theme-idx == 0 && root.section == 0
             && root.panel == 0 ? 118px : 42px;
-        padding-bottom: 14px; spacing: 10px;
+        padding-bottom: root.short-screen ? 4px : 14px; spacing: root.short-screen ? 4px : 10px;
         if !(root.focus-reading && root.section == 4 && root.panel == 0):
         HorizontalLayout { spacing: 8px;
             if root.section == 4: Btn { icon: 1; width: 50px;
@@ -277,12 +313,12 @@ export component AppWindow inherits Window {
                 clicked => { if root.panel != 0 { root.panel = 0; }
                     else { root.nav(root.origin-tab); } } }
             VerticalLayout { horizontal-stretch: 1; spacing: 4px;
-                if root.section != 4 && root.panel == 0: Text {
+                if !root.short-screen && root.section != 4 && root.panel == 0: Text {
                     text: [root.greeting, "БИБЛИОТЕКА", "МЕТКИ", "ЕЩЁ"][root.section];
                     font-size: 11px; font-weight: 650; letter-spacing: 2px;
                     color: Ui.soft; }
                 Text { color: Ui.ink; overflow: elide; vertical-alignment: center;
-                    font-size: root.section == 4 ? 18px : 32px;
+                    font-size: root.section == 4 ? 18px : root.short-screen ? 22px : 32px;
                     font-weight: root.section == 4 ? 650 : 680;
                     letter-spacing: root.section == 4 ? 0px : -0.5px;
                     text: root.section == 4 ? root.title-text
@@ -314,49 +350,123 @@ export component AppWindow inherits Window {
             Btn { icon: 6; width: 50px; accessible-label: "Закрыть сообщение";
                 clicked => { root.status = ""; } }
         }
-        // ---- Полка (макет folio-v3: одна главная карточка, остальное тише) ----
-        if root.section == 0 && root.panel == 0: VerticalLayout {
-            alignment: start; spacing: 12px; vertical-stretch: 0;
-            if root.continue-title != "": Rectangle {
-                height: 140px; border-radius: 20px; clip: true;
-                background: Ui.light ? #ffffff : #19191b;
-                border-width: 1px; border-color: Ui.line;
-                HorizontalLayout { padding: 16px; spacing: 14px;
-                    Rectangle { width: 64px; height: 96px; border-radius: 8px;
-                        clip: true;
-                        Image { source: root.continue-cover; image-fit: cover;
-                            width: parent.width; height: parent.height; } }
-                    VerticalLayout { alignment: center; spacing: 4px;
-                        horizontal-stretch: 1;
-                        Text { text: "ПРОДОЛЖИТЬ · " + root.continue-pct + "%";
-                            color: Ui.warm-ink; font-size: 11px;
-                            font-weight: 650; letter-spacing: 2px; }
-                        Text { text: root.continue-title; color: Ui.ink;
-                            font-family: "serif"; font-size: 20px;
-                            font-weight: 500; overflow: elide; }
-                        Text { text: root.continue-author == ""
-                                ? root.continue-meta
-                                : root.continue-author + " · " + root.continue-meta;
-                            color: Ui.soft; font-size: 13px; overflow: elide; }
-                        Rectangle { height: 6px; }
-                        ProgBar { pct: root.continue-pct; }
+        // A single scrolling shelf keeps both the daily book and navigation reachable.
+        if root.section == 0 && root.panel == 0: shelf-scroll := ScrollView {
+            vertical-stretch: 1; content-width: self.visible-width;
+            VerticalLayout { width: shelf-scroll.visible-width; spacing: 10px; alignment: start;
+                // ---- Полка (макет folio-v3: одна главная карточка, остальное тише) ----
+                VerticalLayout {
+                    alignment: start; spacing: 12px; vertical-stretch: 0;
+                    if root.continue-title != "": Rectangle {
+                        height: 140px; border-radius: 20px; clip: true;
+                        background: Ui.light ? #ffffff : #19191b;
+                        border-width: 1px; border-color: Ui.line;
+                        HorizontalLayout { padding: 16px; spacing: 14px;
+                            Rectangle { width: 64px; height: 96px; border-radius: 8px;
+                                clip: true;
+                                Image { source: root.continue-cover; image-fit: cover;
+                                    width: parent.width; height: parent.height; } }
+                            VerticalLayout { alignment: center; spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text { text: "ПРОДОЛЖИТЬ · " + root.continue-pct + "%";
+                                    color: Ui.warm-ink; font-size: 11px;
+                                    font-weight: 650; letter-spacing: 2px; }
+                                Text { text: root.continue-title; color: Ui.ink;
+                                    font-family: "serif"; font-size: 20px;
+                                    font-weight: 500; overflow: elide; }
+                                Text { text: root.continue-author == ""
+                                        ? root.continue-meta
+                                        : root.continue-author + " · " + root.continue-meta;
+                                    color: Ui.soft; font-size: 13px; overflow: elide; }
+                                Rectangle { height: 6px; }
+                                ProgBar { pct: root.continue-pct; }
+                            }
+                            VerticalLayout { alignment: center;
+                                Rectangle { width: 44px; height: 44px;
+                                    border-radius: 22px;
+                                    background: Ui.light ? #262624 : #ece9e2;
+                                    Icon { kind: 7; x: 12px; y: 10px;
+                                        tint: Ui.light ? #f4f1ea : #111111; } } }
+                        }
+                        accessible-role: button; accessible-label: root.continue-label;
+                        accessible-action-default => { root.open-continue(); }
+                        TouchArea { clicked => { root.open-continue(); } }
                     }
-                    VerticalLayout { alignment: center;
-                        Rectangle { width: 44px; height: 44px;
-                            border-radius: 22px;
-                            background: Ui.light ? #262624 : #ece9e2;
-                            Icon { kind: 7; x: 12px; y: 10px;
-                                tint: Ui.light ? #f4f1ea : #111111; } } }
+                    if root.books.length > 0: Text { text: "ЕЩЁ ЧИТАЕШЬ";
+                        color: Ui.soft; font-size: 11px; font-weight: 650;
+                        letter-spacing: 2px; }
+                    if root.books.length == 0 && root.continue-label == "": EmptyState {
+                        hint: "Здесь появятся книги, которые вы открыли. Начните с каталога или книги дня."; }
                 }
-                accessible-role: button; accessible-label: root.continue-label;
-                accessible-action-default => { root.open-continue(); }
-                TouchArea { clicked => { root.open-continue(); } }
+                for item[i] in root.books: BookLine { book: item; chosen => { root.pick(i); } }
+                // Полка, низ композиции макета: тихая «Книга дня», счётчики и
+                // статус облака своей строкой (не в заголовке секции).
+                VerticalLayout {
+                    spacing: 12px; vertical-stretch: 0;
+                    Rectangle { height: 112px; border-radius: 20px; clip: true;
+                        background: Ui.light ? #ffffff : #19191b;
+                        border-width: 1px; border-color: Ui.line;
+                        HorizontalLayout { padding-left: 16px; padding-right: 16px;
+                            padding-top: 14px; padding-bottom: 14px; spacing: 16px;
+                            Rectangle { width: 56px; height: 84px; border-radius: 6px;
+                                clip: true;
+                                Image { source: root.daily-cover; image-fit: cover;
+                                    width: parent.width; height: parent.height; } }
+                            VerticalLayout { alignment: center; spacing: 3px;
+                                horizontal-stretch: 1;
+                                Text { text: "КНИГА ДНЯ"; color: Ui.soft;
+                                    font-size: 11px; font-weight: 650;
+                                    letter-spacing: 2px; }
+                                Text { text: root.daily; color: Ui.ink;
+                                    font-family: "serif"; font-size: 19px;
+                                    font-weight: 500; overflow: elide; }
+                                Text { text: root.daily-meta; color: Ui.soft;
+                                    font-size: 13px; overflow: elide; }
+                            }
+                            VerticalLayout { alignment: center;
+                                Icon { kind: 15; tint: Ui.faint; } }
+                        }
+                        accessible-role: button; accessible-label: root.daily;
+                        accessible-action-default => { root.open-day(); }
+                        TouchArea { clicked => { root.open-day(); } }
+                    }
+                    Rectangle { border-radius: 20px; clip: true;
+                        background: Ui.light ? #ffffff : #19191b;
+                        border-width: 1px; border-color: Ui.line;
+                        VerticalLayout { padding-left: 16px; padding-right: 16px;
+                            padding-top: 14px; padding-bottom: 14px; spacing: 10px;
+                            HorizontalLayout { spacing: 8px;
+                                for stat in [
+                                    {n: root.shelf-total, label: "книг в каталоге"},
+                                    {n: root.shelf-opened, label: "открыто"},
+                                    {n: root.shelf-finished, label: "дочитано"},
+                                ]: VerticalLayout { spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Text { text: stat.n; color: Ui.ink;
+                                        font-size: 20px; font-weight: 600; }
+                                    Text { text: stat.label; color: Ui.soft;
+                                        font-size: 12px; overflow: elide; }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Ui.line; }
+                            HorizontalLayout { spacing: 10px;
+                                VerticalLayout { alignment: center;
+                                    Icon { kind: 18; tint: Ui.faint; } }
+                                Text { text: root.sync-label; color: Ui.soft;
+                                    font-size: 13px; vertical-alignment: center;
+                                    horizontal-stretch: 1; overflow: elide; }
+                                VerticalLayout { alignment: center;
+                                    Icon { kind: 15; tint: Ui.faint; } }
+                            }
+                        }
+                        accessible-role: button;
+                        accessible-label: root.sync-label;
+                        accessible-action-default => {
+                            root.nav(3); root.panel = 17; }
+                        TouchArea { clicked => { root.nav(3); root.panel = 17; } }
+                    }
+                }
             }
-            if root.books.length > 0: Text { text: "ЕЩЁ ЧИТАЕШЬ";
-                color: Ui.soft; font-size: 11px; font-weight: 650;
-                letter-spacing: 2px; }
-            if root.books.length == 0 && root.continue-label == "": EmptyState {
-                hint: "Здесь появятся книги, которые вы открыли. Начните с каталога или книги дня."; }
         }
         // ---- Каталог: шапка (чипы и поиск по макету folio-v3) ----
         if root.section == 1 && root.panel == 0: VerticalLayout {
@@ -367,6 +477,9 @@ export component AppWindow inherits Window {
                             : "Онлайн-библиотеки";
                         enabled: !root.offline-mode;
                         clicked => { root.panel = 12; } }
+                    if root.short-screen: Chip { text: root.compact-filters ? "Скрыть фильтры" : "Фильтры";
+                        on: root.compact-filters;
+                        clicked => { root.compact-filters = !root.compact-filters; } }
                     Chip { text: "Сетка"; on: root.grid-view;
                         clicked => { root.grid-view = true; } }
                     Chip { text: "Список"; on: !root.grid-view;
@@ -377,7 +490,7 @@ export component AppWindow inherits Window {
                 text <=> root.query;
                 edited(v) => { root.filter(v, root.genre, root.sorting); }
                 accepted(v) => { root.remember-search(v); } }
-            if root.query == "" && root.recents.length > 0: ScrollView {
+            if (!root.short-screen || root.compact-filters) && root.query == "" && root.recents.length > 0: ScrollView {
                 height: 40px; content-width: rec-row.preferred-width;
                 rec-row := HorizontalLayout { spacing: 8px; alignment: start;
                     Text { text: "Недавние:"; color: Ui.soft; font-size: 13px;
@@ -387,7 +500,7 @@ export component AppWindow inherits Window {
                             root.filter(r, root.genre, root.sorting); } }
                 }
             }
-            ScrollView { height: 40px; content-width: genre-row.preferred-width;
+            if !root.short-screen || root.compact-filters: ScrollView { height: 40px; content-width: genre-row.preferred-width;
                 genre-row := HorizontalLayout { spacing: 8px; alignment: start;
                     for name[i] in ["Все", "Избранные", "Русская", "Зарубежная",
                         "Рассказ", "Повесть", "Роман", "Сказка", "Скачанные",
@@ -396,7 +509,7 @@ export component AppWindow inherits Window {
                             root.filter(root.query, i, root.sorting); } }
                 }
             }
-            HorizontalLayout { spacing: 8px;
+            if !root.short-screen || root.compact-filters: HorizontalLayout { spacing: 8px;
                 ScrollView { height: 40px; horizontal-stretch: 1;
                     content-width: sort-row.preferred-width;
                     sort-row := HorizontalLayout { spacing: 8px;
@@ -424,114 +537,20 @@ export component AppWindow inherits Window {
             if root.books.length == 0: EmptyState {
                 hint: "Совпадений нет. Попробуйте другое название или поиск по текстам всех книг."; }
         }
-        if (root.section == 0 || (root.section == 1 && !root.grid-view))
-            && root.panel == 0 && root.books.length > 0: ListView {
+        if root.section == 1 && !root.grid-view && root.panel == 0 && root.books.length > 0: ListView {
             vertical-stretch: 1;
-            for b[i] in root.books: Rectangle {
-                height: 88px; background: transparent;
-                HorizontalLayout { padding: 8px; spacing: 16px;
-                    Rectangle { width: 48px; height: 72px; border-radius: 6px;
-                        clip: true;
-                        Image { source: b.cover; image-fit: cover;
-                            width: parent.width; height: parent.height; } }
-                    VerticalLayout { alignment: center; spacing: 3px;
-                        horizontal-stretch: 1;
-                        Text { text: b.title; color: Ui.ink; font-weight: 650;
-                            overflow: elide; }
-                        Text { text: b.meta; color: Ui.soft; font-size: 12px;
-                            overflow: elide; }
-                        if b.progress > 0: HorizontalLayout { spacing: 8px;
-                            ProgBar { pct: b.progress; width: 110px; y: 4px; }
-                            Text { text: b.progress + "%"; font-size: 11px;
-                                color: Ui.warm-ink; }
-                        }
-                    }
-                    VerticalLayout { alignment: center;
-                        Icon { kind: 15; tint: Ui.faint; } }
-                }
-                Rectangle { y: parent.height - 1px; height: 1px;
-                    background: Ui.line; }
-                accessible-role: button; accessible-label: b.title;
-                accessible-action-default => { root.pick(i); }
-                TouchArea { clicked => { root.pick(i); } }
-            }
-        }
-        // Полка, низ композиции макета: тихая «Книга дня», счётчики и
-        // статус облака своей строкой (не в заголовке секции).
-        if root.section == 0 && root.panel == 0: VerticalLayout {
-            spacing: 12px; vertical-stretch: 0;
-            Rectangle { height: 112px; border-radius: 20px; clip: true;
-                background: Ui.light ? #ffffff : #19191b;
-                border-width: 1px; border-color: Ui.line;
-                HorizontalLayout { padding-left: 16px; padding-right: 16px;
-                    padding-top: 14px; padding-bottom: 14px; spacing: 16px;
-                    Rectangle { width: 56px; height: 84px; border-radius: 6px;
-                        clip: true;
-                        Image { source: root.daily-cover; image-fit: cover;
-                            width: parent.width; height: parent.height; } }
-                    VerticalLayout { alignment: center; spacing: 3px;
-                        horizontal-stretch: 1;
-                        Text { text: "КНИГА ДНЯ"; color: Ui.soft;
-                            font-size: 11px; font-weight: 650;
-                            letter-spacing: 2px; }
-                        Text { text: root.daily; color: Ui.ink;
-                            font-family: "serif"; font-size: 19px;
-                            font-weight: 500; overflow: elide; }
-                        Text { text: root.daily-meta; color: Ui.soft;
-                            font-size: 13px; overflow: elide; }
-                    }
-                    VerticalLayout { alignment: center;
-                        Icon { kind: 15; tint: Ui.faint; } }
-                }
-                accessible-role: button; accessible-label: root.daily;
-                accessible-action-default => { root.open-day(); }
-                TouchArea { clicked => { root.open-day(); } }
-            }
-            Rectangle { border-radius: 20px; clip: true;
-                background: Ui.light ? #ffffff : #19191b;
-                border-width: 1px; border-color: Ui.line;
-                VerticalLayout { padding-left: 16px; padding-right: 16px;
-                    padding-top: 14px; padding-bottom: 14px; spacing: 10px;
-                    HorizontalLayout { spacing: 8px;
-                        for stat in [
-                            {n: root.shelf-total, label: "книг в каталоге"},
-                            {n: root.shelf-opened, label: "открыто"},
-                            {n: root.shelf-finished, label: "дочитано"},
-                        ]: VerticalLayout { spacing: 2px;
-                            horizontal-stretch: 1;
-                            Text { text: stat.n; color: Ui.ink;
-                                font-size: 20px; font-weight: 600; }
-                            Text { text: stat.label; color: Ui.soft;
-                                font-size: 12px; overflow: elide; }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Ui.line; }
-                    HorizontalLayout { spacing: 10px;
-                        VerticalLayout { alignment: center;
-                            Icon { kind: 18; tint: Ui.faint; } }
-                        Text { text: root.sync-label; color: Ui.soft;
-                            font-size: 13px; vertical-alignment: center;
-                            horizontal-stretch: 1; overflow: elide; }
-                        VerticalLayout { alignment: center;
-                            Icon { kind: 15; tint: Ui.faint; } }
-                    }
-                }
-                accessible-role: button;
-                accessible-label: root.sync-label;
-                accessible-action-default => {
-                    root.nav(3); root.panel = 17; }
-                TouchArea { clicked => { root.nav(3); root.panel = 17; } }
-            }
+            for item[i] in root.books: BookLine { book: item; chosen => { root.pick(i); } }
         }
         if root.section == 1 && root.grid-view && root.panel == 0
             && root.books.length > 0: ListView {
             vertical-stretch: 1;
             for row[r] in root.grid-rows: HorizontalLayout {
-                height: 216px; spacing: 10px; padding: 4px;
+                height: root.grid-cover-width * 1.5 + 60px; spacing: 10px; padding: 4px;
                 for cell[col] in [row.a, row.b, row.c]: Rectangle {
                     horizontal-stretch: 1; background: transparent;
-                    if col < row.n: VerticalLayout { spacing: 4px; alignment: start;
-                        Rectangle { width: 104px; height: 156px;
+                    if col < row.n: VerticalLayout { width: root.grid-cover-width; spacing: 4px; alignment: start;
+                        accessible-role: button; accessible-label: cell.title; accessible-action-default => { root.pick(r * 3 + col); }
+                        Rectangle { width: root.grid-cover-width; height: self.width * 1.5;
                             border-radius: 10px; clip: true;
                             Image { source: cell.cover; image-fit: cover;
                                 width: parent.width; height: parent.height; } }
@@ -540,7 +559,7 @@ export component AppWindow inherits Window {
                         Text { text: cell.author; color: Ui.soft; font-size: 12px;
                             overflow: elide; }
                         if cell.progress > 0: ProgBar { pct: cell.progress;
-                            width: 104px; }
+                            width: root.grid-cover-width; }
                     }
                     if col < row.n: TouchArea {
                         clicked => { root.pick(r * 3 + col); } }
@@ -583,7 +602,7 @@ export component AppWindow inherits Window {
         // ---- Читалка ----
         if root.section == 4 && root.panel == 0: VerticalLayout {
             spacing: 6px;
-            if !root.focus-reading: HorizontalLayout { spacing: 8px;
+            if root.show-reader-tools: HorizontalLayout { spacing: 8px;
                 Btn { text: root.chapter-label; horizontal-stretch: 1;
                     clicked => { root.panel = 20; } }
                 Btn { text: "Аа"; width: 64px;
@@ -614,16 +633,16 @@ export component AppWindow inherits Window {
             }
             if root.focus-reading: Btn { text: "Показать панели";
                 clicked => { root.focus-reading = false; } }
-            if !root.focus-reading: HorizontalLayout { spacing: 8px;
+            if root.show-reader-tools: HorizontalLayout { spacing: 8px;
                 Btn { horizontal-stretch: 1; enabled: !root.translate-busy;
                     text: root.translate-busy ? "Перевод…"
                         : root.parallel ? "EN · оригинал"
                         : root.translated ? "EN/RU · параллельно"
                         : "RU · перевод";
                     clicked => { root.toggle-translate(); } }
-                Btn { text: "Закладка"; icon: 4; horizontal-stretch: 1;
+                Btn { text: root.width < 380px ? "" : "Закладка"; accessible-label: "Закладка"; icon: 4; horizontal-stretch: 1;
                     clicked => { root.panel = 2; } }
-                Btn { text: "Найти"; icon: 12; horizontal-stretch: 1;
+                Btn { text: root.width < 380px ? "" : "Найти"; accessible-label: "Найти"; icon: 12; horizontal-stretch: 1;
                     clicked => { root.panel = 1; } }
                 if root.flow: Btn { horizontal-stretch: 1;
                     text: root.autoscroll == 0 ? "Авто"
@@ -635,10 +654,10 @@ export component AppWindow inherits Window {
                             root.autoscroll-paused = !root.autoscroll-paused;
                         } } }
             }
-            if !root.focus-reading && root.reader-eta != "": Text {
+            if root.show-reader-tools && !root.short-screen && root.reader-eta != "": Text {
                 text: root.reader-eta; color: Ui.soft;
                 horizontal-alignment: center; font-size: 12px; overflow: elide; }
-            if !root.focus-reading: Rectangle { height: 18px;
+            if root.show-reader-tools: Rectangle { height: 18px;
                 ProgBar { pct: root.chapter-pct; y: 7px; width: parent.width; }
                 accessible-role: button;
                 accessible-label: "Перейти по главе";
@@ -646,7 +665,7 @@ export component AppWindow inherits Window {
                     root.seek-chapter(clamp(self.mouse-x / parent.width, 0, 1)); } }
             }
             ProgBar { pct: root.reader-pct; }
-            if !root.focus-reading: Text { text: root.page-label;
+            if !root.short-screen && root.show-reader-tools: Text { text: root.page-label;
                 color: Ui.soft; horizontal-alignment: center; font-size: 12px; }
             HorizontalLayout { spacing: 8px;
                 Btn { icon: 1; width: 64px; accessible-label: "Предыдущая страница";
@@ -654,6 +673,9 @@ export component AppWindow inherits Window {
                         ? (root.chapter-index > 0 || root.flow-ratio > 0.00001)
                         : root.can-prev);
                     clicked => { root.turn(false); } }
+                if root.short-screen && !root.focus-reading: Btn { horizontal-stretch: 1;
+                    text: root.compact-reader-tools ? "Скрыть панели" : "Панели";
+                    clicked => { root.compact-reader-tools = !root.compact-reader-tools; } }
                 Btn { text: root.marked ? "Закладка есть" : "Глава";
                     icon: root.marked ? 8 : 16; horizontal-stretch: 1;
                     clicked => { root.panel = 20; } }
@@ -1265,7 +1287,7 @@ export component AppWindow inherits Window {
             act(n) => { root.cloud-action(n); }
             back => { root.panel = 0; }
         }
-        if root.section != 4: Rectangle { height: 68px; border-radius: 20px;
+        if root.section != 4: Rectangle { height: root.short-screen ? 52px : 68px; border-radius: 20px;
             background: Ui.light ? #ffffffee : #1d1d1ff2;
             border-width: 1px; border-color: Ui.line;
             HorizontalLayout { padding: 7px; spacing: 4px;
@@ -1277,10 +1299,10 @@ export component AppWindow inherits Window {
         }
     }
     // Онбординг первого запуска: сцена макета, три коротких обещания, один тап.
-    if root.onboard: Rectangle { background: root.paper;
+    if root.onboard: Rectangle { x: 0; y: 0; background: root.paper;
         width: parent.width; height: parent.height;
         if root.theme-idx == 0: Image { source: @image-url("halftone.png");
-            image-fit: cover; width: parent.width; height: 300px; opacity: 0.95; }
+            image-fit: cover; width: parent.width; height: 300px; opacity: root.short-screen ? 0.3 : 0.95; }
         if root.theme-idx == 0: Rectangle { y: 0; height: 170px;
             background: @linear-gradient(180deg, #10101199 0%, #10101100 100%); }
         // Сцена растворяется в фон до строк: текст не тонет в точках.
@@ -1289,12 +1311,12 @@ export component AppWindow inherits Window {
         Rectangle { y: 235px; height: parent.height - 235px;
             background: root.paper; }
         VerticalLayout { padding-left: 24px; padding-right: 24px;
-            padding-top: 56px; padding-bottom: 24px; spacing: 14px;
+            padding-top: root.short-screen ? 12px : 56px; padding-bottom: root.short-screen ? 8px : 24px; spacing: root.short-screen ? 6px : 14px;
             alignment: start;
             Text { text: "FOLIO"; color: Ui.warm-ink; font-size: 12px;
                 font-weight: 700; letter-spacing: 3px; }
-            Text { text: "Классика, которая\nвсегда с вами"; color: Ui.ink;
-                font-size: 34px; font-weight: 720; wrap: word-wrap; }
+            Text { text: root.short-screen ? "Классика, которая всегда с вами" : "Классика, которая\nвсегда с вами"; color: Ui.ink;
+                font-size: root.short-screen ? 24px : 34px; font-weight: 720; wrap: word-wrap; }
             Rectangle { vertical-stretch: 1; }
             for row in [
                 {icon: 16, head: "15 книг уже внутри",
@@ -1309,7 +1331,7 @@ export component AppWindow inherits Window {
                 VerticalLayout { spacing: 2px; horizontal-stretch: 1;
                     Text { text: row.head; color: Ui.ink; font-size: 16px;
                         font-weight: 650; }
-                    Text { text: row.body; color: Ui.soft; font-size: 13px;
+                    if !root.short-screen: Text { text: row.body; color: Ui.soft; font-size: 13px;
                         wrap: word-wrap; }
                 }
             }
