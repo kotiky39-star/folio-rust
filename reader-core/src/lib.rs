@@ -155,8 +155,12 @@ impl Reader {
         (p.chapter as f32 + ratio) / self.pages.len() as f32
     }
     pub fn find(&self, query: &str) -> Vec<(Position, String)> {
+        self.find_limited(query, usize::MAX)
+    }
+    /// Stop at the consumer's page limit; plain text offsets remain Unicode-safe.
+    pub fn find_limited(&self, query: &str, max_pages: usize) -> Vec<(Position, String)> {
         let needle = norm(query.trim());
-        if needle.is_empty() {
+        if max_pages == 0 || needle.is_empty() {
             return vec![];
         }
         let mut out = Vec::new();
@@ -203,6 +207,7 @@ impl Reader {
                     pos,
                     format!("{} · {}", self.titles[c], preview.replace('\n', " ")),
                 ));
+                if out.len() == max_pages { return out; }
             }
         }
         out
@@ -426,6 +431,15 @@ mod tests {
         assert!(r.finished());
         while r.step(false) {}
         assert_eq!(r.position, first);
+    }
+    #[test]
+    fn limited_search_returns_the_same_positions_without_collecting_other_pages() {
+        let r = Reader::from_document("a", doc(&"Яблоко 🦋 ".repeat(1100)), Position::default()).unwrap();
+        let all = r.find("яблоко");
+        assert!(all.len() > 5);
+        assert_eq!(r.find_limited("яблоко", 0), vec![]);
+        assert_eq!(r.find_limited("яблоко", 5), all[..5]);
+        assert_eq!(r.find_limited("яблоко", all.len() + 1), all);
     }
     #[test]
     fn normalized_search_handles_cross_page_and_non_ascii() {

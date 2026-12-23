@@ -1,1 +1,8 @@
 /target/
+
+/build/
+/*.apk
+/signing/
+*.keystore
+*.jks
+__pycache__/

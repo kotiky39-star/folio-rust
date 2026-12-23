@@ -7,6 +7,8 @@ export component CloudPanel inherits ScrollView {
     in property <bool> available;
     in property <bool> busy;
     in property <bool> signed;
+    in property <bool> automatic;
+    in property <string> account;
     in property <bool> reviewed;
     callback login(string,string,bool);
     callback act(int);
@@ -19,7 +21,7 @@ export component CloudPanel inherits ScrollView {
                 color: Ui.ink; vertical-alignment: center; }
         }
         Text { wrap: word-wrap; color: Ui.soft; font-size: 14px;
-            text: "Синхронизация автоматическая: при входе и после изменений, когда есть сеть. Сессия сохраняется на телефоне. В облако уходят позиции чтения, закладки, цитаты, коллекции, статистика и настройки, но не тексты книг. Удаления с другого устройства не распространяются."; }
+            text: "Вход сам по себе ничего не отправляет. После включения автосинхронизации с выбранным аккаунтом объединяются позиции, закладки, цитаты, заметки, история поиска, коллекции, статистика и настройки. Тексты книг не отправляются. Удаления с другого устройства не распространяются."; }
         Rectangle { background: Ui.surf; border-radius: 16px;
             border-width: 1px; border-color: Ui.line;
             HorizontalLayout { padding: 14px; spacing: 14px;
@@ -48,7 +50,11 @@ export component CloudPanel inherits ScrollView {
                 clicked => { root.login(email.text, pass.text, true); pass.text = ""; } }
         }
         if root.signed: VerticalLayout { spacing: 8px;
-            Btn { primary: true; text: "Синхронизировать сейчас";
+            Text { text: "Аккаунт: " + root.account; wrap: word-wrap; color: Ui.soft; font-size: 13px; }
+            Btn { primary: !root.automatic;
+                text: root.automatic ? "Отключить автосинхронизацию" : "Связать библиотеку: включить автосинхронизацию";
+                enabled: !root.busy; clicked => { root.act(6); } }
+            if root.automatic: Btn { primary: true; text: "Синхронизировать сейчас";
                 enabled: !root.busy; clicked => { root.act(5); } }
             Btn { text: "Посмотреть состояние облака";
                 enabled: !root.busy; clicked => { root.act(0); } }

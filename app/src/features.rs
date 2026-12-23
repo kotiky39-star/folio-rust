@@ -1,5 +1,5 @@
 //! Convenience features: chapter translation RU with cache, word translation,
-//! quotes export, offline mode, self-update via Google Drive channel.
+//! quotes export, offline mode, optional owner-configured self-update.
 use super::*;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -200,19 +200,32 @@ pub(super) fn quotes_text(a: &App) -> String {
 }
 
 
-// --- Самообновление: канал в Google Drive Максима (anyone/reader) ---
+// --- Optional, owner-configured update channel ---
 pub(super) const VERSION_CODE: i64 = 11;
 pub(super) const VERSION_NAME: &str = "0.7.1";
-const UPDATE_MANIFEST_URL: &str =
-    "https://drive.usercontent.google.com/download?id=1D-xOpHYX_lyApcSMvsnHp6r6XKLZor0d&export=download&confirm=t";
-const UPDATE_APK_URL: &str =
-    "https://drive.usercontent.google.com/download?id=1DupAJGURxOVusK3_iwIMzwvSC60QKsky&export=download&confirm=t";
+fn update_channel(manifest: Option<&str>, apk: Option<&str>) -> Result<(String, String), String> {
+    let parse = |raw: Option<&str>| -> Result<String, String> {
+        let v = raw.ok_or("Канал обновлений не настроен в этой сборке")?;
+        let u = url::Url::parse(v).map_err(|_| "Неверный адрес канала обновлений")?;
+        if u.scheme() != "https" || u.host_str().is_none() || u.username() != "" ||
+            u.password().is_some() || u.fragment().is_some() || v.trim() != v {
+            return Err("Для канала обновлений нужен HTTPS без данных входа и фрагмента".into());
+        }
+        Ok(v.to_owned())
+    };
+    let pair = (parse(manifest)?, parse(apk)?);
+    if pair.0 == pair.1 { return Err("Укажите отдельные URL манифеста и приложения".into()); }
+    Ok(pair)
+}
+fn configured_update() -> Result<(String, String), String> {
+    update_channel(option_env!("FOLIO_UPDATE_MANIFEST_URL"), option_env!("FOLIO_UPDATE_APK_URL"))
+}
 const MAX_APK: u64 = 96 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Release { name: String }
 
-fn parse_release(bytes: &[u8], current: i64) -> Result<Option<Release>, String> {
+fn parse_release(bytes: &[u8], current: i64, pinned_apk: &str) -> Result<Option<Release>, String> {
     if bytes.len() > 64 * 1024 { return Err("Манифест обновления слишком большой".into()); }
     let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "Неверный манифест обновления")?;
     let code = v["versionCode"].as_i64().filter(|n| (1..=i32::MAX as i64).contains(n))
@@ -220,7 +233,7 @@ fn parse_release(bytes: &[u8], current: i64) -> Result<Option<Release>, String> 
     let name = v["versionName"].as_str()
         .filter(|n| !n.trim().is_empty() && n.chars().count() <= 64 && !n.chars().any(char::is_control))
         .ok_or("В манифесте нет versionName")?;
-    if v["apkUrl"].as_str() != Some(UPDATE_APK_URL) {
+    if v["apkUrl"].as_str() != Some(pinned_apk) {
         return Err("APK в манифесте не из канала Folio".into());
     }
     Ok((code > current).then(|| Release { name: name.into() }))
@@ -231,17 +244,18 @@ fn http_get(url: &str, secs: u64) -> Result<ureq::Response, String> {
         .timeout(std::time::Duration::from_secs(secs))
         .timeout_connect(std::time::Duration::from_secs(8))
         .build().get(url).call()
-        .map_err(|e| format!("Нет ответа Google Drive: {e}"))?;
-    if r.status() != 200 { return Err(format!("Google Drive ответил {}", r.status())); }
+        .map_err(|_| "Нет ответа от канала обновлений".to_owned())?;
+    if r.status() != 200 { return Err(format!("Канал обновлений ответил {}", r.status())); }
     Ok(r)
 }
 
 fn check_release() -> Result<Option<Release>, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    http_get(UPDATE_MANIFEST_URL, 20)?.into_reader().take(64 * 1024 + 1)
+    let (manifest, apk) = configured_update()?;
+    http_get(&manifest, 20)?.into_reader().take(64 * 1024 + 1)
         .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    parse_release(&bytes, VERSION_CODE)
+    parse_release(&bytes, VERSION_CODE, &apk)
 }
 
 fn download_apk(dir: &std::path::Path) -> Result<PathBuf, String> {
@@ -249,7 +263,8 @@ fn download_apk(dir: &std::path::Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join("folio-update.part");
     let dest = dir.join("folio-update.apk");
-    let body = http_get(UPDATE_APK_URL, 180)?;
+    let (_, apk) = configured_update()?;
+    let body = http_get(&apk, 180)?;
     if body.header("Content-Length").and_then(|s| s.parse::<u64>().ok())
         .is_some_and(|n| n > MAX_APK) { return Err("APK обновления слишком большой".into()); }
     let write = (|| -> Result<(), String> {
@@ -524,6 +539,7 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
         match set_offline(&mut a.lib, on) {
             Ok(()) => {
                 u.set_offline_mode(on);
+                if on && u.get_online_busy() { u.invoke_online_cancel(); }
                 a.persist(&u);
                 a.refresh(&u);
                 u.set_status(
@@ -553,6 +569,11 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
             // next step a re-download, not a fresh check.
             UPDATE_READY.with(|r| *r.borrow_mut() = None);
         }
+        if offline_mode(&a.lib) {
+            u.set_update_label("Режим «всё офлайн»: новые обновления не проверяются и не скачиваются".into());
+            return;
+        }
+        if let Err(e) = configured_update() { u.set_update_label(e.into()); return; }
         let offer = UPDATE_OFFER.with(|o| o.borrow().clone());
         let (tx, rx) = mpsc::channel();
         let job: Box<dyn FnOnce() + Send> = match offer {
@@ -580,8 +601,8 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
                 UPDATE_RX.with(|slot| *slot.borrow_mut() = Some(rx));
                 u.set_update_busy(true);
                 u.set_update_label(if UPDATE_OFFER.with(|o| o.borrow().is_some()) {
-                    "Скачиваем обновление из Google Drive…".into()
-                } else { "Проверяем обновление в Google Drive…".into() });
+                    "Скачиваем обновление из канала Folio…".into()
+                } else { "Проверяем обновление в канале Folio…".into() });
             }
             Err(e) => u.set_status(format!("Не удалось запустить обновление: {e}").into()),
         }
@@ -601,7 +622,7 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
             if let Some(dir) = UPDATE_DIR.with(|d| d.borrow().clone()) {
                 if let Ok(m) = std::fs::metadata(dir.join("folio-update.part")) {
                     u.set_update_label(format!(
-                        "Скачиваем обновление из Google Drive… {:.1} МБ",
+                        "Скачиваем обновление из канала Folio… {:.1} МБ",
                         m.len() as f64 / 1048576.0).into());
                 }
             }
@@ -718,12 +739,17 @@ mod tests {
     }
     #[test]
     fn release_parse_pins_channel_and_version() {
+        let manifest = "https://updates.example.invalid/manifest.json";
+        let apk = "https://updates.example.invalid/folio.apk";
+        assert!(update_channel(None, Some(apk)).is_err());
+        assert!(update_channel(Some(manifest), Some("http://updates.example.invalid/folio.apk")).is_err());
+        assert_eq!(update_channel(Some(manifest), Some(apk)).unwrap().1, apk);
         let doc = |code: i64, url: &str| format!(
             r#"{{"versionCode":{code},"versionName":"0.6.0","apkUrl":"{url}"}}"#);
-        assert!(parse_release(doc(9, UPDATE_APK_URL).as_bytes(), 8).unwrap().is_some());
-        assert!(parse_release(doc(8, UPDATE_APK_URL).as_bytes(), 8).unwrap().is_none());
-        assert!(parse_release(doc(9, "https://example.test/x.apk").as_bytes(), 8).is_err());
-        assert!(parse_release(b"{}", 7).is_err());
+        assert!(parse_release(doc(9, apk).as_bytes(), 8, apk).unwrap().is_some());
+        assert!(parse_release(doc(8, apk).as_bytes(), 8, apk).unwrap().is_none());
+        assert!(parse_release(doc(9, "https://example.test/x.apk").as_bytes(), 8, apk).is_err());
+        assert!(parse_release(b"{}", 7, apk).is_err());
     }
     #[test]
     fn parallel_text_interleaves_paragraphs() {

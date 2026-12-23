@@ -5,7 +5,6 @@ use std::io::Read;
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
-const ORIGIN: &str = "https://juqwksdlxzhhyydudkek.supabase.co";
 const LIMIT: usize = 6 * 1024 * 1024;
 type R<T> = Result<T, String>;
 pub struct Session {
@@ -113,12 +112,14 @@ impl Transport for Http {
 pub struct Client<T = Http> {
     transport: T,
     public: String,
+    origin: Url,
 }
 impl Client<Http> {
     pub fn configured() -> R<Self> {
         let k = option_env!("FOLIO_SUPABASE_PUBLISHABLE_KEY")
             .ok_or("Облако не настроено в этой сборке: сборщику нужен публичный ключ проекта")?;
-        Self::new(k, Http::default())
+        let origin = option_env!("FOLIO_SUPABASE_URL").ok_or("Сборщику нужен адрес проекта Supabase")?;
+        Self::new(origin, k, Http::default())
     }
 }
 fn uuid(s: &str) -> bool {
@@ -154,9 +155,6 @@ fn session(v: &Value) -> R<Session> {
         refresh: token("refresh_token")?,
     })
 }
-fn endpoint(path: &str) -> Url {
-    Url::parse(ORIGIN).unwrap().join(path).unwrap()
-}
 fn okay(s: u16) -> R<()> {
     if (200..300).contains(&s) {
         Ok(())
@@ -171,7 +169,11 @@ fn okay(s: u16) -> R<()> {
     }
 }
 impl<T: Transport> Client<T> {
-    pub fn new(key: &str, transport: T) -> R<Self> {
+    pub fn new(origin: &str, key: &str, transport: T) -> R<Self> {
+        let origin = Url::parse(origin).map_err(|_| "Неверный адрес проекта Supabase")?;
+        if origin.scheme() != "https" || origin.host_str().is_none() || !origin.username().is_empty()
+            || origin.password().is_some() || origin.query().is_some() || origin.fragment().is_some()
+            || origin.path() != "/" { return Err("Адрес облака должен быть HTTPS origin".into()); }
         if !key.starts_with("sb_publishable_")
             || key.len() < 20
             || key.len() > 1024
@@ -187,8 +189,10 @@ impl<T: Transport> Client<T> {
         Ok(Self {
             transport,
             public: key.into(),
+            origin,
         })
     }
+    fn endpoint(&self, path: &str) -> Url { self.origin.join(path).expect("static endpoint") }
     fn call(
         &self,
         verb: &str,
@@ -228,7 +232,7 @@ impl<T: Transport> Client<T> {
         };
         let (status, v) = self.call(
             "POST",
-            endpoint(path),
+            self.endpoint(path),
             None,
             Some(&json!({"email":email.trim(),"password":password})),
             false,
@@ -258,7 +262,7 @@ impl<T: Transport> Client<T> {
         if status == 401 {
             let (code, v) = self.call(
                 "POST",
-                endpoint("/auth/v1/token?grant_type=refresh_token"),
+                self.endpoint("/auth/v1/token?grant_type=refresh_token"),
                 None,
                 Some(&json!({"refresh_token":s.refresh.as_str()})),
                 false,
@@ -275,7 +279,7 @@ impl<T: Transport> Client<T> {
         Ok(out)
     }
     pub fn pull(&self, s: &mut Session) -> R<Option<Row>> {
-        let mut u = endpoint("/rest/v1/svecha_state");
+        let mut u = self.endpoint("/rest/v1/svecha_state");
         u.query_pairs_mut()
             .append_pair("user_id", &format!("eq.{}", s.uid))
             .append_pair("select", "user_id,state,updated_at");
@@ -291,7 +295,7 @@ impl<T: Transport> Client<T> {
                 return Err("В облаке есть поля неизвестного формата. Запись отключена, чтобы их не потерять; локальное объединение доступно.".into());
             }
         }
-        let mut u = endpoint("/rest/v1/svecha_state");
+        let mut u = self.endpoint("/rest/v1/svecha_state");
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         let mut doc = json!({"state":data,"updated_at":now});
         let verb = if let Some(row) = expected {
@@ -523,7 +527,7 @@ mod tests {
     }
     impl Transport for Mock {
         fn request(&self, r: Request) -> R<(u16, Value)> {
-            assert_eq!(r.url.host_str(), Some("juqwksdlxzhhyydudkek.supabase.co"));
+            assert_eq!(r.url.host_str(), Some("project.example.invalid"));
             self.req.borrow_mut().push((
                 r.verb.into(),
                 r.url.as_str().into(),
@@ -544,7 +548,7 @@ mod tests {
         json!({"progress":{},"settings":{"fontSize":18},"extra":"never sent","cloudAuth":{"access_token":"not-transmitted"},"extBooks":["book text"]})
     }
     fn make(out: Vec<(u16, Value)>) -> Client<Mock> {
-        Client::new("sb_publishable_mock_fixture", Mock::new(out)).unwrap()
+        Client::new("https://project.example.invalid", "sb_publishable_mock_fixture", Mock::new(out)).unwrap()
     }
     #[test]
     fn no_secret_or_book_body_is_sent_and_no_automatic_sync_on_login() {

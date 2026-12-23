@@ -107,6 +107,10 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
     let app_search = app.clone();
     ui.on_online_search(move |provider, q| {
         let Some(u) = w.upgrade() else { return };
+        if u.get_offline_mode() {
+            u.set_online_info("Режим «всё офлайн»: поиск недоступен".into());
+            return;
+        }
         // 5 = «Новое у любимых авторов»: Internet Archive по создателям.
         let (p, query) = if provider == 5 {
             let authors = folio_reader_core::study::followed_authors(
@@ -176,6 +180,10 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
     let w = ui.as_weak();
     ui.on_online_get(move |idx| {
         let Some(u) = w.upgrade() else { return };
+        if u.get_offline_mode() {
+            u.set_online_info("Режим «всё офлайн»: загрузка недоступна".into());
+            return;
+        }
         let mut n = n.borrow_mut();
         let Some(h) = n
             .hits

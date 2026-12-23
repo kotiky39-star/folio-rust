@@ -409,8 +409,13 @@ impl App {
         let mut es = all.clone();
         let scope = GENRES.get(self.genre.max(0) as usize).unwrap_or(&"Все");
         let q = norm(self.query.trim());
+        // A shelf hero and an "also reading" row should never denote the same book.
+        let recent = all.iter()
+            .filter_map(|e| self.lib.progress.get(&e.id).map(|p| (&e.id, p)))
+            .max_by_key(|(id, p)| (p.last, *id));
         if ui.get_section() == 0 {
-            es.retain(|e| self.lib.progress.contains_key(&e.id));
+            es.retain(|e| self.lib.progress.contains_key(&e.id)
+                && recent.is_none_or(|(id, _)| id != &e.id));
             es.sort_by_key(|e| std::cmp::Reverse(self.lib.progress[&e.id].last));
         } else {
             es.retain(|e| {
@@ -422,7 +427,7 @@ impl App {
                         "Только избранные" => self.lib.favorites.contains(&e.id),
                         "Русская" => e.lang == "ru",
                         "Зарубежная" => e.lang == "en",
-                        "Скачанные" => e.id.starts_with("ext:"),
+                        "Скачанные" => self.downloaded(&e.id),
                         "Ещё не читал" => !self.lib.progress.contains_key(&e.id),
                         g => e.genre == g,
                     }
@@ -515,7 +520,6 @@ impl App {
         ui.set_shelf_opened(self.lib.progress.len() as i32);
         ui.set_shelf_finished(self.lib.finished.len() as i32);
         ui.set_daily_cover(cover_image(b.id));
-        let recent = self.lib.progress.iter().max_by_key(|(_, p)| p.last);
         self.continue_id = recent.map(|(id, _)| id.clone());
         match recent {
             Some((id, p)) => {
@@ -766,7 +770,7 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
             };
             let Some(doc) = doc else { continue };
             if let Ok(r) = Reader::from_document(&e.id, doc, Position::default()) {
-                for (pos, label) in r.find(&query).into_iter().take(5) {
+                for (pos, label) in r.find_limited(&query, 5.min(50 - labels.len())) {
                     labels.push(format!("{} · {}", e.title, label));
                     positions.push(pos);
                     books.push(e.id.clone());
@@ -987,6 +991,23 @@ mod interaction {
         assert_eq!(u.get_books().row_count(), 0);
         u.invoke_nav(1);
         assert_eq!(u.get_books().row_count(), 15);
+        u.invoke_offline_toggle();
+        u.invoke_cloud_login("reader@example.invalid".into(), "".into(), false);
+        assert!(u.get_cloud_info().contains("офлайн"));
+        assert!(!u.get_cloud_busy());
+        u.invoke_cloud_action(0);
+        assert!(u.get_cloud_info().contains("не отправлен"));
+        u.invoke_cloud_action(2);
+        assert!(u.get_cloud_info().contains("не отправлен"));
+        u.invoke_online_search(0, "offline".into());
+        assert!(!u.get_online_busy());
+        assert!(u.get_online_info().contains("офлайн"));
+        u.invoke_online_get(0);
+        assert!(u.get_online_info().contains("офлайн"));
+        u.invoke_check_update();
+        assert!(!u.get_update_busy());
+        assert!(u.get_update_label().contains("офлайн"));
+        u.invoke_offline_toggle();
         u.invoke_filter("Алиса".into(), 0, 1);
         assert_eq!(u.get_books().row_count(), 1);
         u.invoke_pick(0);
@@ -1126,6 +1147,11 @@ mod frame_tests {
         u.set_panel(0);
         u.invoke_pick(0);
         frame("card");
+        u.invoke_card_download();
+        u.invoke_nav(1);
+        u.invoke_filter("".into(), 8, 0);
+        assert_eq!(u.get_result_count(), 1);
+        u.invoke_pick(0);
         u.invoke_card_read();
         let b = frame("reader");
         u.set_panel(20);
@@ -1133,12 +1159,13 @@ mod frame_tests {
         u.set_panel(0);
         assert!(a.iter().zip(&b).filter(|(l, r)| l != r).count() > 3000);
         u.invoke_nav(0);
+        assert_eq!(u.get_result_count(), 0, "the only open book is already the shelf hero");
+        assert!(!u.get_continue_label().is_empty());
         frame("shelf-continue");
         u.invoke_nav(3);
         u.invoke_prefs(24, 1, true, 16);
         u.invoke_nav(0);
-        u.invoke_pick(0);
-        u.invoke_card_read();
+        u.invoke_open_continue();
         let c = frame("reader-light");
         assert!(b.iter().zip(c).filter(|(l, r)| *l != r).count() > 20000);
         u.hide().unwrap();

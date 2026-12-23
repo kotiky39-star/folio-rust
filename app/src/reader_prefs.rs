@@ -408,9 +408,9 @@ mod tests {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(350));
         drop(u);
         let reopened = make_window(Some(path));
-        assert_eq!(reopened.get_books().row_count(), 1);
-        reopened.invoke_pick(0);
-        reopened.invoke_card_read();
+        assert_eq!(reopened.get_books().row_count(), 0);
+        assert!(!reopened.get_continue_title().is_empty());
+        reopened.invoke_open_continue();
         assert!(reopened.get_flow());
         assert!((reopened.get_flow_ratio() - 0.32).abs() < 0.00001);
         drop(reopened);

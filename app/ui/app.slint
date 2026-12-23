@@ -223,6 +223,7 @@ export component AppWindow inherits Window {
         triggered => { root.online-poll(); } }
     in property <string> cloud-info; in property <bool> cloud-available;
     in property <bool> cloud-busy;
+    in property <bool> cloud-auto; in property <string> cloud-account;
     in property <bool> cloud-session; in property <bool> cloud-reviewed;
     callback cloud-login(string,string,bool); callback cloud-action(int);
     callback cloud-poll();
@@ -354,7 +355,7 @@ export component AppWindow inherits Window {
             if root.books.length > 0: Text { text: "ЕЩЁ ЧИТАЕШЬ";
                 color: Ui.soft; font-size: 11px; font-weight: 650;
                 letter-spacing: 2px; }
-            if root.books.length == 0: EmptyState {
+            if root.books.length == 0 && root.continue-label == "": EmptyState {
                 hint: "Здесь появятся книги, которые вы открыли. Начните с каталога или книги дня."; }
         }
         // ---- Каталог: шапка (чипы и поиск по макету folio-v3) ----
@@ -1259,7 +1260,7 @@ export component AppWindow inherits Window {
         if root.section == 3 && root.panel == 17: CloudPanel {
             info: root.cloud-info; available: root.cloud-available;
             busy: root.cloud-busy;
-            signed: root.cloud-session; reviewed: root.cloud-reviewed;
+            signed: root.cloud-session; reviewed: root.cloud-reviewed; automatic: root.cloud-auto; account: root.cloud-account;
             login(e,p,r) => { root.cloud-login(e, p, r); }
             act(n) => { root.cloud-action(n); }
             back => { root.panel = 0; }

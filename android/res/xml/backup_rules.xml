@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="folio-cloud-session.json" />
+    <exclude domain="file" path="folio-cloud-session.tmp" />
+    <exclude domain="file" path="folio-update.apk" />
+    <exclude domain="file" path="folio-update.part" />
+</full-backup-content>
