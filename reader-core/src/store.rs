@@ -31,6 +31,9 @@ impl Store {
             dirty: true,
         }
     }
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.index.parent().filter(|x| !x.as_os_str().is_empty()).map(|x| x.to_owned())
+    }
     fn parent(&self) -> Result<&Path, String> {
         self.index
             .parent()

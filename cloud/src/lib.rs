@@ -1,4 +1,4 @@
-//! Manual sync for Svecha. Never send local book text, backup files or tokens in a
+//! Sync for Folio. Never send local book text, backup files or tokens in a
 //! state payload. No redirects, no public log of body/credentials, no silent writes.
 use serde_json::{json, Map, Value};
 use std::io::Read;
@@ -16,6 +16,18 @@ pub struct Session {
 impl Session {
     pub fn uid(&self) -> &str {
         &self.uid
+    }
+    /// Refresh token for durable storage in the app's private directory.
+    pub fn refresh_token(&self) -> &str {
+        &self.refresh
+    }
+    /// Restore a persisted session; the access token is renewed on first use.
+    pub fn restore(uid: &str, refresh: &str) -> Option<Self> {
+        if !uuid(uid) || refresh.is_empty() || refresh.len() >= 16384
+            || refresh.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return None;
+        }
+        Some(Self { uid: uid.into(), access: Zeroizing::new(String::new()), refresh: Zeroizing::new(refresh.into()) })
     }
 }
 pub enum Login {
@@ -72,7 +84,7 @@ impl Transport for Http {
         };
         let response = match sent {
             Ok(v) | Err(ureq::Error::Status(_, v)) => v,
-            Err(_) => return Err("Нет соединения с сервером Свечи".into()),
+            Err(_) => return Err("Нет соединения с сервером Folio".into()),
         };
         let status = response.status();
         if !(200..300).contains(&status) {
@@ -154,7 +166,7 @@ fn okay(s: u16) -> R<()> {
             403 => "Сервер отказал в доступе".into(),
             409 | 412 => "Облако изменилось. Обновите просмотр перед записью".into(),
             429 => "Слишком много запросов. Попробуйте позже".into(),
-            _ => format!("Сервер Свечи: HTTP {s}"),
+            _ => format!("Сервер Folio: HTTP {s}"),
         })
     }
 }
@@ -238,8 +250,11 @@ impl<T: Transport> Client<T> {
         body: Option<&Value>,
         rep: bool,
     ) -> R<Value> {
-        let (mut status, mut out) =
-            self.call(verb, u.clone(), Some(s.access.as_str()), body, rep)?;
+        let (mut status, mut out) = if s.access.is_empty() {
+            (401, Value::Null)
+        } else {
+            self.call(verb, u.clone(), Some(s.access.as_str()), body, rep)?
+        };
         if status == 401 {
             let (code, v) = self.call(
                 "POST",

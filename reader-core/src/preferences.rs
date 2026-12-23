@@ -33,6 +33,8 @@ pub struct View {
     pub scroll: bool,
     pub face: u8,
     pub warmth: u8,
+    /// Межстрочный интервал как в обычной версии: 145, 165 или 190 (%).
+    pub leading: u16,
 }
 pub fn view(l: &Library) -> View {
     let v = &l.legacy_v2.as_ref().unwrap_or(&Value::Null)["state"]["settings"];
@@ -46,10 +48,15 @@ pub fn view(l: &Library) -> View {
         scroll: v["readerMode"] == "scroll",
         face,
         warmth: v["warmth"].as_u64().unwrap_or(0).min(45) as u8,
+        leading: match v["leading"].as_f64() {
+            Some(x) if x < 1.55 => 145,
+            Some(x) if x > 1.75 => 190,
+            _ => 165,
+        },
     }
 }
 pub fn set(l: &mut Library, v: View) -> Result<(), String> {
-    if v.face > 3 || v.warmth > 45 {
+    if v.face > 3 || v.warmth > 45 || !matches!(v.leading, 145 | 165 | 190) {
         return Err("Некорректное оформление".into());
     }
     let s = table(l, "settings")?;
@@ -62,9 +69,121 @@ pub fn set(l: &mut Library, v: View) -> Result<(), String> {
         json!(["serif", "sans", "mono", "large"][v.face as usize]),
     );
     s.insert("warmth".into(), json!(v.warmth));
+    s.insert("leading".into(), json!(v.leading as f64 / 100.0));
     l.settings.serif = matches!(v.face, 0 | 3);
     Ok(())
 }
+/// Оформление приложения (0.6.0): акцент, тема по времени, онбординг, движение.
+/// Хранится в тех же settings, что и остальное, и переживает облако/бэкап v2.
+fn setting(l: &Library, key: &str) -> serde_json::Value {
+    l.legacy_v2.as_ref().unwrap_or(&Value::Null)["state"]["settings"][key].clone()
+}
+fn put(l: &mut Library, key: &str, v: Value) -> Result<(), String> {
+    table(l, "settings")?.insert(key.into(), v);
+    Ok(())
+}
+pub fn accent(l: &Library) -> u8 {
+    setting(l, "folioAccent").as_u64().unwrap_or(0).min(3) as u8
+}
+pub fn set_accent(l: &mut Library, v: u8) -> Result<(), String> {
+    if v > 3 { return Err("Некорректный акцент".into()); }
+    put(l, "folioAccent", json!(v))
+}
+pub fn theme_auto(l: &Library) -> bool { setting(l, "folioThemeAuto") == true }
+pub fn set_theme_auto(l: &mut Library, on: bool) -> Result<(), String> {
+    put(l, "folioThemeAuto", json!(on))
+}
+/// Тема по времени: 07:00–19:59 светлая, ночью тёмная; ручная тема — запасная.
+pub fn effective_theme(manual: u8, auto: bool, hour: u32) -> u8 {
+    if auto { if (7..20).contains(&hour) { 1 } else { 0 } } else { manual.min(2) }
+}
+pub fn motion(l: &Library) -> bool { setting(l, "folioMotion") != false }
+pub fn set_motion(l: &mut Library, on: bool) -> Result<(), String> {
+    put(l, "folioMotion", json!(on))
+}
+pub fn onboarded(l: &Library) -> bool { setting(l, "folioOnboarded") == true }
+pub fn set_onboarded(l: &mut Library) -> Result<(), String> {
+    put(l, "folioOnboarded", json!(true))
+}
+/// Онбординг — только совсем новому читателю; у кого уже есть прогресс,
+/// приветствие при обновлении не всплывает.
+pub fn needs_onboarding(l: &Library) -> bool {
+    !onboarded(l) && l.progress.is_empty() && l.marks.is_empty() && l.favorites.is_empty()
+}
+pub fn greeting(hour: u32) -> &'static str {
+    match hour { 5..=10 => "ДОБРОЕ УТРО", 11..=16 => "ДОБРЫЙ ДЕНЬ",
+        17..=22 => "ДОБРЫЙ ВЕЧЕР", _ => "ДОБРОЙ НОЧИ" }
+}
+
+/// --- 0.7.0: автопрокрутка, скорость чтения, тап-зоны, тёплый фильтр ---
+/// Скорость автопрокрутки: 0 выкл, 1 медленно, 2 обычно, 3 быстро.
+pub fn autoscroll(l: &Library) -> u8 {
+    setting(l, "folioAutoscroll").as_u64().unwrap_or(0).min(3) as u8
+}
+pub fn set_autoscroll(l: &mut Library, v: u8) -> Result<(), String> {
+    if v > 3 { return Err("Некорректная скорость автопрокрутки".into()); }
+    put(l, "folioAutoscroll", json!(v))
+}
+/// Секунд на один экран при автопрокрутке (0 = выключена).
+pub fn autoscroll_screen_seconds(speed: u8) -> f32 {
+    match speed { 1 => 48.0, 2 => 32.0, 3 => 20.0, _ => 0.0 }
+}
+/// Личная скорость чтения для оценки времени: 140/180/220 слов в минуту.
+pub fn reading_wpm(l: &Library) -> u16 {
+    match setting(l, "folioWpm").as_u64() { Some(140) => 140, Some(220) => 220, _ => 180 }
+}
+pub fn set_reading_wpm(l: &mut Library, wpm: u16) -> Result<(), String> {
+    if !matches!(wpm, 140 | 180 | 220) { return Err("Некорректная скорость чтения".into()); }
+    put(l, "folioWpm", json!(wpm))
+}
+fn minutes_label(words: usize, wpm: u16) -> String {
+    let mins = (words as f32 / wpm.max(1) as f32).ceil() as u64;
+    if mins < 1 { "меньше минуты".into() }
+    else if mins < 60 { format!("~{mins} мин") }
+    else if mins % 60 == 0 { format!("~{} ч", mins / 60) }
+    else { format!("~{} ч {} мин", mins / 60, mins % 60) }
+}
+/// «До конца главы ~12 мин · до конца книги ~2 ч 10 мин».
+pub fn eta_label(chapter_words: usize, book_words: usize, wpm: u16) -> String {
+    if book_words == 0 { return "Книга дочитана".into(); }
+    format!("До конца главы {} · до конца книги {}",
+        minutes_label(chapter_words, wpm), minutes_label(book_words, wpm))
+}
+/// Тап-зоны наоборот (для левой руки) и защита от случайных касаний.
+pub fn tap_swap(l: &Library) -> bool { setting(l, "folioTapSwap") == true }
+pub fn set_tap_swap(l: &mut Library, on: bool) -> Result<(), String> {
+    put(l, "folioTapSwap", json!(on))
+}
+pub fn tap_lock(l: &Library) -> bool { setting(l, "folioTapLock") == true }
+pub fn set_tap_lock(l: &mut Library, on: bool) -> Result<(), String> {
+    put(l, "folioTapLock", json!(on))
+}
+/// Тёплый фильтр по расписанию: вечером и ночью не ниже 25%.
+pub fn warm_auto(l: &Library) -> bool { setting(l, "folioWarmAuto") == true }
+pub fn set_warm_auto(l: &mut Library, on: bool) -> Result<(), String> {
+    put(l, "folioWarmAuto", json!(on))
+}
+pub fn effective_warmth(manual: u8, auto: bool, hour: u32) -> u8 {
+    if auto && !(7..20).contains(&hour) { manual.max(25) } else { manual }
+}
+/// Грубая оценка сложности английского текста по выборке: длина слов и фраз.
+/// Честная эвристика для выбора книги, а не экзамен CEFR.
+pub fn english_level(sample: &str) -> Option<&'static str> {
+    let words: Vec<&str> = sample.split_whitespace().take(4000).collect();
+    if words.len() < 200 { return None; }
+    let letters: usize = words.iter()
+        .map(|w| w.chars().filter(|c| c.is_alphabetic()).count()).sum();
+    let avg = letters as f32 / words.len() as f32;
+    let long = words.iter()
+        .filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 8).count();
+    let long_share = long as f32 / words.len() as f32;
+    let sentences = sample.matches(['.', '!', '?']).count().max(1);
+    let per_sentence = words.len() as f32 / sentences as f32;
+    let score = avg + long_share * 6.0 + (per_sentence / 18.0).min(1.5);
+    Some(if score < 5.4 { "A2" } else if score < 6.2 { "B1" }
+        else if score < 7.0 { "B2" } else { "C1" })
+}
+
 pub fn chapter_text(r: &Reader) -> String {
     r.pages[r.position.chapter].concat()
 }
@@ -167,13 +286,15 @@ mod tests {
             View {
                 scroll: true,
                 face: 2,
-                warmth: 0
+                warmth: 0,
+                leading: 190
             }
         );
         let v = View {
             scroll: false,
             face: 3,
             warmth: 35,
+            leading: 190,
         };
         set(&mut l, v).unwrap();
         assert_eq!(view(&l), v);
@@ -181,6 +302,31 @@ mod tests {
             l.legacy_v2.as_ref().unwrap()["state"]["settings"]["leading"],
             1.9
         );
+    }
+    #[test]
+    fn accent_auto_theme_onboarding_roundtrip() {
+        let mut l = Library::default();
+        assert!(needs_onboarding(&l));
+        assert_eq!(accent(&l), 0);
+        set_accent(&mut l, 2).unwrap();
+        set_theme_auto(&mut l, true).unwrap();
+        set_motion(&mut l, false).unwrap();
+        assert!(set_accent(&mut l, 4).is_err());
+        let copy = Library::decode(&l.encode().unwrap()).unwrap();
+        assert_eq!(accent(&copy), 2);
+        assert!(theme_auto(&copy));
+        assert!(!motion(&copy));
+        assert_eq!(effective_theme(2, true, 12), 1);
+        assert_eq!(effective_theme(2, true, 23), 0);
+        assert_eq!(effective_theme(2, true, 6), 0);
+        assert_eq!(effective_theme(2, false, 12), 2);
+        assert_eq!(greeting(8), "ДОБРОЕ УТРО");
+        assert_eq!(greeting(2), "ДОБРОЙ НОЧИ");
+        set_onboarded(&mut l).unwrap();
+        assert!(!needs_onboarding(&l));
+        let mut veteran = Library::default();
+        veteran.favorites.insert("alice".into());
+        assert!(!needs_onboarding(&veteran));
     }
     #[test]
     fn range_checks() {
@@ -191,9 +337,39 @@ mod tests {
             View {
                 scroll: true,
                 face: 4,
-                warmth: 0
+                warmth: 0,
+                leading: 165
             }
         )
         .is_err());
+    }
+    #[test]
+    fn reader_comfort_settings_roundtrip() {
+        let mut l = Library::default();
+        assert_eq!(autoscroll(&l), 0);
+        assert_eq!(reading_wpm(&l), 180);
+        set_autoscroll(&mut l, 2).unwrap();
+        set_reading_wpm(&mut l, 220).unwrap();
+        set_tap_swap(&mut l, true).unwrap();
+        set_tap_lock(&mut l, true).unwrap();
+        set_warm_auto(&mut l, true).unwrap();
+        assert!(set_autoscroll(&mut l, 4).is_err());
+        assert!(set_reading_wpm(&mut l, 999).is_err());
+        let copy = Library::decode(&l.encode().unwrap()).unwrap();
+        assert_eq!(autoscroll(&copy), 2);
+        assert_eq!(reading_wpm(&copy), 220);
+        assert!(tap_swap(&copy) && tap_lock(&copy) && warm_auto(&copy));
+        assert_eq!(autoscroll_screen_seconds(0), 0.0);
+        assert!(autoscroll_screen_seconds(3) < autoscroll_screen_seconds(1));
+        assert_eq!(effective_warmth(0, true, 22), 25);
+        assert_eq!(effective_warmth(40, true, 22), 40);
+        assert_eq!(effective_warmth(0, true, 12), 0);
+        assert_eq!(effective_warmth(0, false, 22), 0);
+        assert_eq!(eta_label(1800, 23400, 180),
+            "До конца главы ~10 мин · до конца книги ~2 ч 10 мин");
+        assert_eq!(eta_label(0, 0, 180), "Книга дочитана");
+        let easy = "The cat sat on the mat. ".repeat(60);
+        assert_eq!(english_level(&easy), Some("A2"));
+        assert_eq!(english_level("too short"), None);
     }
 }

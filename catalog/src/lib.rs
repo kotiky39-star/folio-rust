@@ -4,7 +4,8 @@ use folio_reader_core::Chapter;
 use serde_json::Value;
 use std::fmt;
 use std::io::Read;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -78,12 +79,40 @@ fn err(s: impl Into<String>) -> CatalogError {
     CatalogError(s.into())
 }
 
+/// Управление идущим запросом из UI: пауза чтения, отмена, прогресс в байтах.
+/// Пауза останавливает чтение тела; отмена прерывает между порциями.
+#[derive(Default)]
+pub struct Control {
+    cancelled: AtomicBool,
+    paused: AtomicBool,
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+impl Control {
+    pub fn cancel(&self) { self.cancelled.store(true, Ordering::Relaxed); }
+    pub fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Relaxed) }
+    pub fn set_paused(&self, on: bool) { self.paused.store(on, Ordering::Relaxed); }
+    pub fn paused(&self) -> bool { self.paused.load(Ordering::Relaxed) }
+    /// (скачано, всего или 0 если сервер не сказал размер)
+    pub fn progress(&self) -> (usize, usize) {
+        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
+    }
+    fn wait(&self) -> R<()> {
+        while self.paused() {
+            if self.cancelled() { return Err(err("Загрузка отменена")); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if self.cancelled() { return Err(err("Загрузка отменена")); }
+        Ok(())
+    }
+}
 pub trait Transport {
     fn get(&self, url: &Url, max_bytes: usize) -> R<Vec<u8>>;
 }
 #[derive(Clone)]
 pub struct Https {
     agent: ureq::Agent,
+    control: Option<Arc<Control>>,
 }
 pub struct Client<T = Https> {
     http: T,
@@ -94,7 +123,11 @@ impl Default for Client<Https> {
     }
 }
 impl Client<Https> {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_control(None) }
+    pub fn new_controlled(control: Arc<Control>) -> Self {
+        Self::with_control(Some(control))
+    }
+    fn with_control(control: Option<Arc<Control>>) -> Self {
         Self {
             http: Https {
                 agent: ureq::AgentBuilder::new()
@@ -103,6 +136,7 @@ impl Client<Https> {
                     .timeout_connect(Duration::from_secs(6))
                     .user_agent("FolioRust/0.1 (https://github.com/kotiky39-star/folio-rust)")
                     .build(),
+                control,
             },
         }
     }
@@ -147,23 +181,43 @@ impl Transport for Https {
             *last = Some(Instant::now());
             drop(last);
         }
-        let began = Instant::now();
+        let ctl = self.control.clone();
+        let mut deadline = Instant::now() + Duration::from_secs(90);
         let mut u = start.clone();
-        for _ in 0..=4 {
-            let time = Duration::from_secs(25)
-                .checked_sub(began.elapsed())
+        let mut out: Vec<u8> = Vec::new();
+        let mut resumes = 0u8;
+        'request: loop {
+            if let Some(c) = &ctl { c.wait()?; }
+            let time = deadline
+                .checked_duration_since(Instant::now())
                 .filter(|x| !x.is_zero())
                 .ok_or_else(|| err("Каталог не ответил вовремя"))?;
-            let resp = self
-                .agent
-                .get(u.as_str())
-                .timeout(time)
-                .call()
-                .map_err(|e| match e {
-                    ureq::Error::Status(n, _) => err(format!("Каталог вернул HTTP {n}")),
-                    _ => err("Нет связи с каталогом"),
-                })?;
-            if (300..400).contains(&resp.status()) {
+            // identity: иначе gzip ломает и прогресс, и byte-range докачку.
+            let mut req = self.agent.get(u.as_str())
+                .set("Accept-Encoding", "identity")
+                .timeout(time.min(Duration::from_secs(30)));
+            if !out.is_empty() {
+                // Докачка после обрыва: просим остаток, а не книгу заново.
+                req = req.set("Range", &format!("bytes={}-", out.len()));
+            }
+            let resp = match req.call() {
+                Ok(r) => r,
+                Err(ureq::Error::Status(416, _)) if !out.is_empty() => return Ok(out),
+                Err(ureq::Error::Status(n, _)) => {
+                    return Err(err(format!("Каталог вернул HTTP {n}")))
+                }
+                Err(_) => {
+                    if !out.is_empty() && resumes < 3
+                        && !ctl.as_ref().is_some_and(|c| c.cancelled()) {
+                        resumes += 1;
+                        deadline = Instant::now() + Duration::from_secs(60);
+                        continue 'request;
+                    }
+                    return Err(err("Нет связи с каталогом"));
+                }
+            };
+            let status = resp.status();
+            if (300..400).contains(&status) {
                 let next = resp
                     .header("Location")
                     .and_then(|s| u.join(s).ok())
@@ -172,29 +226,63 @@ impl Transport for Https {
                     return Err(err("Переход за пределы каталога не выполнен"));
                 }
                 u = next;
-                continue;
+                continue 'request;
             }
-            if !(200..300).contains(&resp.status()) {
+            if status == 200 && !out.is_empty() {
+                out.clear(); // сервер проигнорировал Range — начинаем честно
+            } else if status != 200 && status != 206 {
                 return Err(err("Неожиданный ответ каталога"));
             }
-            if resp
-                .header("Content-Length")
+            if let Some(c) = &ctl {
+                let total = resp.header("Content-Length")
+                    .and_then(|x| x.parse::<usize>().ok())
+                    .map(|n| n + if status == 206 { out.len() } else { 0 })
+                    .unwrap_or(0);
+                if total > 0 { c.total.store(total, Ordering::Relaxed); }
+                c.done.store(out.len(), Ordering::Relaxed);
+            }
+            if resp.header("Content-Length")
                 .and_then(|x| x.parse::<usize>().ok())
-                .is_some_and(|s| s > max)
+                .is_some_and(|s| s + out.len() > max)
             {
                 return Err(err("Ответ слишком большой"));
             }
-            let mut out = Vec::new();
-            resp.into_reader()
-                .take(max as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(|_| err("Не удалось прочитать ответ"))?;
-            if out.len() > max {
-                return Err(err("Ответ слишком большой"));
+            let mut reader = resp.into_reader();
+            let mut buf = [0u8; 16384];
+            loop {
+                if let Some(c) = &ctl {
+                    let paused_at = Instant::now();
+                    c.wait()?;
+                    deadline += paused_at.elapsed();
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) => return Ok(out),
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        if out.len() > max {
+                            return Err(err("Ответ слишком большой"));
+                        }
+                        if let Some(c) = &ctl {
+                            c.done.store(out.len(), Ordering::Relaxed);
+                        }
+                        if Instant::now() > deadline {
+                            return Err(err("Каталог не ответил вовремя"));
+                        }
+                    }
+                    Err(_) => {
+                        if ctl.as_ref().is_some_and(|c| c.cancelled()) {
+                            return Err(err("Загрузка отменена"));
+                        }
+                        if !out.is_empty() && resumes < 3 {
+                            resumes += 1;
+                            deadline = Instant::now() + Duration::from_secs(60);
+                            continue 'request;
+                        }
+                        return Err(err("Не удалось прочитать ответ"));
+                    }
+                }
             }
-            return Ok(out);
         }
-        Err(err("Слишком много переходов каталога"))
     }
 }
 fn strv(v: &Value) -> String {
@@ -962,6 +1050,17 @@ mod tests {
         ]));
         let hs = c.search(Provider::Wikisource, "title").unwrap();
         assert!(c.download(&hs[0]).is_err());
+    }
+    #[test]
+    fn control_pause_cancel_and_progress_are_observable() {
+        let c = Control::default();
+        assert_eq!(c.progress(), (0, 0));
+        c.set_paused(true);
+        assert!(c.paused());
+        c.cancel();
+        assert!(c.wait().is_err());
+        c.set_paused(false);
+        assert!(c.wait().is_err());
     }
     #[test]
     fn plain_text_verse_and_unheaded_long_books_remain_readable() {

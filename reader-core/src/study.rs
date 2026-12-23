@@ -259,6 +259,123 @@ pub fn set_volume_pages(l: &mut Library, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+// --- Паритет с обычной версией: авторы, недавние поиски, напоминания ---
+pub fn followed_authors(l: &Library) -> Vec<String> {
+    list(l, "followedAuthors").iter()
+        .filter_map(|v| v.as_str().map(str::to_owned)).collect()
+}
+pub fn toggle_follow(l: &mut Library, author: &str) -> Result<bool, String> {
+    let author = author.trim();
+    if author.is_empty() { return Err("Нет автора".into()); }
+    let a = array(l, "followedAuthors")?;
+    if let Some(i) = a.iter().position(|v| v.as_str() == Some(author)) {
+        a.remove(i); Ok(false)
+    } else { a.push(author.into()); Ok(true) }
+}
+pub fn recent_searches(l: &Library) -> Vec<String> {
+    list(l, "recentSearches").iter()
+        .filter_map(|v| v.as_str().map(str::to_owned)).take(4).collect()
+}
+pub fn remember_search(l: &mut Library, q: &str) -> Result<(), String> {
+    let q = q.trim();
+    if q.chars().count() < 2 { return Ok(()); }
+    let a = array(l, "recentSearches")?;
+    a.retain(|v| v.as_str().is_none_or(|x| norm(x) != norm(q)));
+    a.insert(0, q.into());
+    a.truncate(8);
+    Ok(())
+}
+pub fn reminder(l: &Library, quote: bool) -> bool {
+    state(l).and_then(|s| s.get(if quote { "quoteReminder" } else { "goalReminder" })?.as_bool())
+        .unwrap_or(false)
+}
+pub fn set_reminder(l: &mut Library, quote: bool, on: bool) -> Result<(), String> {
+    state_mut(l)?.insert(
+        if quote { "quoteReminder" } else { "goalReminder" }.into(), on.into());
+    Ok(())
+}
+pub fn year_seconds(l: &Library, year: i32) -> u64 {
+    let prefix = format!("{year}-");
+    state(l).and_then(|s| s.get("stats")?["days"].as_object())
+        .into_iter().flat_map(|d| d.iter())
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .filter_map(|(_, v)| v.as_u64()).fold(0, u64::saturating_add)
+}
+/// Достижения обычной версии; заработанные фиксируются с датой и не сгорают.
+pub fn achievements(l: &Library, finished: usize, streak: u64,
+                    today_min: u64, goal_min: u64) -> Vec<(String, bool)> {
+    let total_h = total_seconds(l) / 3600;
+    let earned = state(l).and_then(|s| s.get("achievements")?.as_object());
+    let defs: [(&str, bool); 8] = [
+        ("Первая книга", finished >= 1),
+        ("3 книги", finished >= 3),
+        ("10 книг", finished >= 10),
+        ("7 дней подряд", streak >= 7),
+        ("30 дней подряд", streak >= 30),
+        ("10 часов чтения", total_h >= 10),
+        ("50 часов чтения", total_h >= 50),
+        ("Цель сегодня", today_min >= goal_min && goal_min > 0),
+    ];
+    defs.into_iter().map(|(label, now)| {
+        (label.into(), now || earned.is_some_and(|e| e.contains_key(label)))
+    }).collect()
+}
+pub fn record_achievements(l: &mut Library, list: &[(String, bool)],
+                           date: &str) -> Result<bool, String> {
+    let mut changed = false;
+    let a = obj(l, "achievements")?;
+    for (label, done) in list {
+        if *done && !a.contains_key(label) {
+            a.insert(label.clone(), date.into()); changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+
+/// --- 0.7.0: время по книгам и заметки к главам ---
+/// Секунды чтения конкретной книги (для статистики по книгам).
+pub fn tick_book(l: &mut Library, id: &str, delta: u64) -> Result<(), String> {
+    if id.is_empty() { return Ok(()); }
+    let st = obj(l, "stats")?;
+    let books = st.entry("books").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or("Повреждена статистика по книгам")?;
+    let val = books.get(id).and_then(Value::as_u64).unwrap_or(0)
+        .saturating_add(delta);
+    books.insert(id.into(), val.into());
+    Ok(())
+}
+pub fn book_seconds(l: &Library) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = state(l)
+        .and_then(|s| s.get("stats")?["books"].as_object())
+        .into_iter().flatten()
+        .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+/// Заметка к главе: одна на главу, пустой текст удаляет.
+pub fn chapter_note(l: &Library, id: &str, chapter: usize) -> String {
+    state(l).and_then(|s| s.get("chapterNotes")?[format!("{id}#{chapter}")].as_str())
+        .unwrap_or("").into()
+}
+pub fn set_chapter_note(l: &mut Library, id: &str, chapter: usize,
+                        text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.chars().count() > 2000 {
+        return Err("Заметка к главе: до 2000 знаков".into());
+    }
+    let notes = obj(l, "chapterNotes")?;
+    let key = format!("{id}#{chapter}");
+    if text.is_empty() { notes.remove(&key); }
+    else { notes.insert(key, text.into()); }
+    Ok(())
+}
+pub fn chapter_notes_count(l: &Library) -> usize {
+    state(l).and_then(|s| s.get("chapterNotes")?.as_object())
+        .map(|o| o.len()).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,7 +403,36 @@ mod tests {
         assert!(deck(&b).is_empty());
         unquote(&mut b, 0).unwrap();
         assert!(quotes(&b).is_empty());
+        assert!(toggle_follow(&mut b, "Антон Чехов").unwrap());
+        assert_eq!(followed_authors(&b), vec!["Антон Чехов"]);
+        remember_search(&mut b, "Алиса").unwrap();
+        remember_search(&mut b, "алиса").unwrap();
+        assert_eq!(recent_searches(&b).len(), 1);
+        set_reminder(&mut b, false, true).unwrap();
+        assert!(reminder(&b, false) && !reminder(&b, true));
+        let ach = achievements(&b, 1, 7, 30, 20);
+        assert!(ach[0].1 && ach[3].1 && ach[7].1 && !ach[1].1);
+        assert!(record_achievements(&mut b, &ach, "2026-12-23").unwrap());
+        assert!(achievements(&b, 0, 0, 0, 20)[3].1);
         remove_collection(&mut b, "Любимые").unwrap();
         assert!(b.imports.contains_key(&id));
+    }
+    #[test]
+    fn book_time_and_chapter_notes_roundtrip() {
+        let mut l = Library::default();
+        tick_book(&mut l, "alice", 600).unwrap();
+        tick_book(&mut l, "alice", 60).unwrap();
+        tick_book(&mut l, "dama", 120).unwrap();
+        tick_book(&mut l, "", 999).unwrap();
+        assert_eq!(book_seconds(&l),
+            vec![("alice".to_string(), 660), ("dama".to_string(), 120)]);
+        set_chapter_note(&mut l, "alice", 2, "  Кролик опаздывает  ").unwrap();
+        assert_eq!(chapter_note(&l, "alice", 2), "Кролик опаздывает");
+        assert_eq!(chapter_notes_count(&l), 1);
+        let copy = Library::decode(&l.encode().unwrap()).unwrap();
+        assert_eq!(chapter_note(&copy, "alice", 2), "Кролик опаздывает");
+        set_chapter_note(&mut l, "alice", 2, "").unwrap();
+        assert_eq!(chapter_notes_count(&l), 0);
+        assert!(set_chapter_note(&mut l, "alice", 0, &"я".repeat(2001)).is_err());
     }
 }

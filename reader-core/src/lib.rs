@@ -27,6 +27,7 @@ pub struct Reader {
     pub id: String,
     pub titles: Vec<String>,
     pages: Vec<Vec<String>>,
+    chapter_words: Vec<usize>,
     pub position: Position,
 }
 
@@ -68,15 +69,18 @@ impl Reader {
         if doc.chapters.is_empty() {
             return Err("В книге нет глав".into());
         }
-        let (titles, pages) = doc
+        let (titles, pages): (Vec<String>, Vec<Vec<String>>) = doc
             .chapters
             .into_iter()
             .map(|ch| (ch.title, paginate(&ch.paragraphs.join("\n\n"))))
             .unzip();
+        let chapter_words: Vec<usize> = pages.iter().map(|ch: &Vec<String>| ch.iter()
+            .map(|p| p.split_whitespace().count()).sum()).collect();
         let mut r = Self {
             id: id.to_owned(),
             titles,
             pages,
+            chapter_words,
             position: Position::default(),
         };
         r.seek(pos);
@@ -122,6 +126,21 @@ impl Reader {
             })
         }
         self.position != p
+    }
+    /// Доля текущей главы в постраничном режиме (для второй полосы прогресса).
+    pub fn chapter_fraction(&self) -> f32 {
+        if self.finished() { 1.0 }
+        else { self.position.page as f32 / self.pages_here().max(1) as f32 }
+    }
+    pub fn total_words(&self) -> usize { self.chapter_words.iter().sum() }
+    /// Слов осталось в главе и в книге при доле главы `ratio` (0..1).
+    pub fn words_left(&self, ratio: f32) -> (usize, usize) {
+        let ratio = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.0 };
+        let here = self.chapter_words.get(self.position.chapter).copied().unwrap_or(0);
+        let chapter = (here as f32 * (1.0 - ratio)).round() as usize;
+        let later: usize = self.chapter_words.iter()
+            .skip(self.position.chapter + 1).sum();
+        (chapter, chapter + later)
     }
     pub fn finished(&self) -> bool {
         self.position.chapter + 1 == self.pages.len() && self.position.page + 1 == self.pages_here()
