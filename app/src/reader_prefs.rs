@@ -7,6 +7,15 @@ pub(super) fn configure(l: &Library, u: &AppWindow) {
     u.set_flow(v.scroll);
     u.set_face(v.face.into());
     u.set_warmth(v.warmth.into());
+    use chrono::Timelike;
+    u.set_warmth_effective(prefs::effective_warmth(
+        v.warmth, prefs::warm_auto(l), chrono::Local::now().hour()).into());
+    u.set_leading(v.leading.into());
+    u.set_autoscroll(prefs::autoscroll(l).into());
+    u.set_wpm(prefs::reading_wpm(l).into());
+    u.set_tap_swap(prefs::tap_swap(l));
+    u.set_tap_lock(prefs::tap_lock(l));
+    u.set_warm_auto(prefs::warm_auto(l));
 }
 pub(super) fn sync(l: &mut Library, r: &Reader, u: &AppWindow) {
     configure(l, u);
@@ -14,7 +23,7 @@ pub(super) fn sync(l: &mut Library, r: &Reader, u: &AppWindow) {
         let q = prefs::resume(l, r);
         u.set_page_text(prefs::chapter_text(r).into());
         u.set_flow_ratio(q as f32 / prefs::PRECISION as f32);
-        labels(r, u, u.get_flow_ratio());
+        labels(l, r, u, u.get_flow_ratio());
         let already = l.finished.contains(&r.id);
         l.visit(r);
         if !already && q < prefs::PRECISION {
@@ -26,11 +35,17 @@ pub(super) fn sync(l: &mut Library, r: &Reader, u: &AppWindow) {
     } else {
         u.set_page_text(r.page().into());
         u.set_flow_ratio(0.0);
+        let ratio = r.chapter_fraction();
+        u.set_chapter_pct((ratio * 100.).round() as i32);
+        let (ch, book) = r.words_left(ratio);
+        u.set_reader_eta(prefs::eta_label(ch, book, prefs::reading_wpm(l)).into());
         l.visit(r);
     }
+    u.set_chapter_note(folio_reader_core::study::chapter_note(
+        l, &r.id, r.position.chapter).into());
     u.set_reader_id(r.id.clone().into());
 }
-fn labels(r: &Reader, u: &AppWindow, ratio: f32) {
+fn labels(l: &Library, r: &Reader, u: &AppWindow, ratio: f32) {
     let percent =
         ((r.position.chapter as f32 + ratio) * 100.0 / r.titles.len() as f32).round() as i32;
     u.set_page_label(
@@ -43,6 +58,10 @@ fn labels(r: &Reader, u: &AppWindow, ratio: f32) {
         )
         .into(),
     );
+    u.set_reader_pct(percent);
+    u.set_chapter_pct((ratio * 100.).round() as i32);
+    let (ch, book) = r.words_left(ratio);
+    u.set_reader_eta(prefs::eta_label(ch, book, prefs::reading_wpm(l)).into());
     u.set_can_next(
         r.position.chapter + 1 < r.titles.len() || (u.get_flow_has_range() && ratio < 0.99999),
     );
@@ -57,7 +76,7 @@ fn remember(a: &mut App, u: &AppWindow, f: f32) {
     }
     let ratio = q as f32 / prefs::PRECISION as f32;
     u.set_flow_ratio(ratio);
-    labels(r, u, ratio);
+    labels(&a.lib, r, u, ratio);
     let mark = a
         .lib
         .marks
@@ -132,6 +151,7 @@ pub(super) fn connect(u: &AppWindow, a: Rc<RefCell<App>>) {
                 scroll: flow,
                 face,
                 warmth,
+                leading: u.get_leading().clamp(145, 190) as u16,
             };
             if let Err(e) = prefs::set(&mut a.lib, v) {
                 u.set_status(e.into());
@@ -144,6 +164,22 @@ pub(super) fn connect(u: &AppWindow, a: Rc<RefCell<App>>) {
             } else {
                 a.persist(&u)
             }
+        });
+    }
+    {
+        let ui = u.as_weak();
+        let app = a.clone();
+        u.on_reader_leading(move |leading| {
+            let Some(u) = ui.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            let mut v = prefs::view(&a.lib);
+            v.leading = match leading { 145 => 145, 190 => 190, _ => 165 };
+            if let Err(e) = prefs::set(&mut a.lib, v) {
+                u.set_status(e.into());
+                return;
+            }
+            configure(&a.lib, &u);
+            a.persist(&u);
         });
     }
     {
@@ -189,6 +225,122 @@ pub(super) fn connect(u: &AppWindow, a: Rc<RefCell<App>>) {
             }
         });
     }
+    macro_rules! comfort { ($name:ident, |$a:ident, $u:ident $(,$arg:ident)*| $body:block) => {{
+        let ui = u.as_weak(); let app = a.clone();
+        u.$name(move |$($arg),*| {
+            if let Some($u) = ui.upgrade() {
+                let mut guard = app.borrow_mut(); let $a = &mut *guard; $body
+            }
+        });
+    }}}
+    comfort!(on_autoscroll_set, |a, u, v| {
+        match u8::try_from(v).map_err(|_| "Некорректная скорость".to_string())
+            .and_then(|v| prefs::set_autoscroll(&mut a.lib, v)) {
+            Ok(()) => {
+                u.set_autoscroll_paused(false);
+                configure(&a.lib, &u);
+                a.persist(&u);
+                if v > 0 && !u.get_flow() {
+                    u.set_status("Автопрокрутка заработает в режиме «Прокрутка главы»".into());
+                }
+            }
+            Err(e) => u.set_status(e.into()),
+        }
+    });
+    comfort!(on_wpm_set, |a, u, v| {
+        match u16::try_from(v).map_err(|_| "Некорректная скорость".to_string())
+            .and_then(|v| prefs::set_reading_wpm(&mut a.lib, v)) {
+            Ok(()) => {
+                configure(&a.lib, &u);
+                if a.reader.is_some() { a.sync_reader(&u); } else { a.persist(&u); }
+            }
+            Err(e) => u.set_status(e.into()),
+        }
+    });
+    comfort!(on_tap_swap_toggle, |a, u| {
+        let on = !prefs::tap_swap(&a.lib);
+        if prefs::set_tap_swap(&mut a.lib, on).is_ok() {
+            configure(&a.lib, &u); a.persist(&u);
+        }
+    });
+    comfort!(on_tap_lock_toggle, |a, u| {
+        let on = !prefs::tap_lock(&a.lib);
+        if prefs::set_tap_lock(&mut a.lib, on).is_ok() {
+            configure(&a.lib, &u); a.persist(&u);
+            u.set_status(if on {
+                "Края страницы больше не листают; кнопки и громкость работают"
+            } else { "Листание краями страницы включено" }.into());
+        }
+    });
+    comfort!(on_warm_auto_toggle, |a, u| {
+        let on = !prefs::warm_auto(&a.lib);
+        if prefs::set_warm_auto(&mut a.lib, on).is_ok() {
+            configure(&a.lib, &u); a.persist(&u);
+            u.set_status(if on {
+                "Тёплый фильтр сам усилится вечером и ночью"
+            } else { "Тёплый фильтр только вручную" }.into());
+        }
+    });
+    comfort!(on_seek_chapter, |a, u, f| {
+        if u.get_translated() || a.reader.is_none() { return; }
+        let f = f.clamp(0.0, 1.0);
+        if u.get_flow() {
+            remember(a, &u, f);
+            a.persist(&u);
+        } else if let Some(r) = a.reader.as_mut() {
+            let page = ((f * r.pages_here() as f32) as usize)
+                .min(r.pages_here() - 1);
+            let chapter = r.position.chapter;
+            r.seek(Position { chapter, page });
+            a.sync_reader(&u);
+        }
+    });
+    {
+        // Автопрокрутка: тик 100 мс из Slint, запись на диск — не чаще раза в 5 с.
+        let ui = u.as_weak();
+        let app = a.clone();
+        let save = save.clone();
+        u.on_autoscroll_tick(move || {
+            let Some(u) = ui.upgrade() else { return };
+            if !u.get_flow() || u.get_section() != 4 || u.get_panel() != 0
+                || u.get_translated() || u.get_autoscroll_paused() {
+                return;
+            }
+            let mut guard = app.borrow_mut();
+            let a = &mut *guard;
+            let secs = prefs::autoscroll_screen_seconds(prefs::autoscroll(&a.lib));
+            if secs <= 0.0 { return; }
+            let unit = u.get_flow_unit().clamp(0.000001, 1.0);
+            let next = u.get_flow_ratio() + unit * 0.1 / secs;
+            if next >= 1.0 {
+                let stepped = a.reader.as_mut()
+                    .is_some_and(|r| prefs::step_chapter(r, true));
+                if stepped {
+                    if let Some(r) = a.reader.as_mut() {
+                        let _ = prefs::record(&mut a.lib, r, 0);
+                    }
+                    a.sync_reader(&u);
+                } else {
+                    remember(a, &u, 1.0);
+                    u.set_autoscroll_paused(true);
+                    a.persist(&u);
+                    u.set_status("Книга дочитана, автопрокрутка на паузе".into());
+                }
+                return;
+            }
+            remember(a, &u, next);
+            if !save.running() {
+                let ui = ui.clone();
+                let app = app.clone();
+                save.start(slint::TimerMode::SingleShot,
+                    Duration::from_secs(5), move || {
+                        if let Some(u) = ui.upgrade() {
+                            app.borrow_mut().persist(&u);
+                        }
+                    });
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +357,7 @@ mod tests {
         u.invoke_nav(1);
         u.invoke_filter("Алиса".into(), 0, 1);
         u.invoke_pick(0);
+        u.invoke_card_read();
         let page = u.get_page_text();
         u.invoke_reader_style(true, 2, 15);
         assert!(u.get_flow());
@@ -223,6 +376,23 @@ mod tests {
         u.set_flow_unit(0.125);
         u.invoke_turn(true);
         assert!((u.get_flow_ratio() - 0.645).abs() < 0.00001);
+        u.invoke_autoscroll_set(3);
+        assert_eq!(u.get_autoscroll(), 3);
+        u.set_flow_unit(0.32);
+        let before = u.get_flow_ratio();
+        u.invoke_autoscroll_tick();
+        assert!(u.get_flow_ratio() > before);
+        u.invoke_wpm_set(140);
+        assert_eq!(u.get_wpm(), 140);
+        assert!(u.get_reader_eta().contains("До конца"));
+        u.invoke_tap_swap_toggle();
+        assert!(u.get_tap_swap());
+        u.invoke_tap_lock_toggle();
+        assert!(u.get_tap_lock());
+        u.invoke_warm_auto_toggle();
+        assert!(u.get_warm_auto());
+        u.invoke_seek_chapter(0.25);
+        assert!((u.get_flow_ratio() - 0.25).abs() < 0.001);
         u.invoke_reader_sleep(15);
         u.invoke_reader_sleep(0);
         assert_eq!(u.get_sleep_minutes(), 0);
@@ -240,6 +410,7 @@ mod tests {
         let reopened = make_window(Some(path));
         assert_eq!(reopened.get_books().row_count(), 1);
         reopened.invoke_pick(0);
+        reopened.invoke_card_read();
         assert!(reopened.get_flow());
         assert!((reopened.get_flow_ratio() - 0.32).abs() < 0.00001);
         drop(reopened);

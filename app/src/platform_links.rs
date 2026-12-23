@@ -9,6 +9,8 @@ type Complete = Box<dyn FnOnce(Outcome) + Send + 'static>;
 enum Request {
     View { url: String, prefer_pdf: bool },
     Share(String),
+    Install(String),
+    Extras { goal: bool, quote: bool, title: String, meta: String },
 }
 
 fn selected_link(input: &str) -> Result<Request, String> {
@@ -66,6 +68,23 @@ pub(crate) fn open_url(url: &str, completion: impl FnOnce(Outcome) + Send + 'sta
 pub(crate) fn share_text(text: &str, completion: impl FnOnce(Outcome) + Send + 'static) -> Outcome {
     dispatch(selected_text(text)?, Box::new(completion))
 }
+/// Установка скачанного обновления через Java-мост PackageInstaller
+/// (com.maxim.svecha.rust.Updater); пакет и версию проверяет Android-сторона.
+/// Напоминания и виджет через Java-мост FolioExtras.
+pub(crate) fn apply_extras(goal: bool, quote: bool, title: &str, meta: &str,
+                           completion: impl FnOnce(Outcome) + Send + 'static) -> Outcome {
+    dispatch(Request::Extras {
+        goal, quote,
+        title: title.chars().take(120).collect(),
+        meta: meta.chars().take(120).collect(),
+    }, Box::new(completion))
+}
+pub(crate) fn install_update(path: &str, completion: impl FnOnce(Outcome) + Send + 'static) -> Outcome {
+    if path.is_empty() || path.contains('\0') {
+        return Err("Некорректный путь обновления".into());
+    }
+    dispatch(Request::Install(path.to_owned()), Box::new(completion))
+}
 
 #[cfg(target_os = "android")]
 thread_local! {static ACTIVE:std::cell::RefCell<Option<slint::android::AndroidApp>>=const{std::cell::RefCell::new(None)};}
@@ -122,6 +141,8 @@ fn dispatch(req: Request, done: Complete) -> Outcome {
             drop(text);
             Err("Системное меню отправки доступно в Android-версии".into())
         }
+        Request::Install(_) => Err("Установка обновления доступна в Android-версии".into()),
+        Request::Extras { .. } => Ok(()), // виджет/напоминания — только Android
     }
 }
 
@@ -132,7 +153,7 @@ mod framework {
     use super::{Outcome, Request};
     use jni::{
         errors::Error,
-        objects::{JObject, JValue},
+        objects::{JClass, JObject, JValue},
         JNIEnv, JavaVM,
     };
     use std::ffi::c_void;
@@ -234,9 +255,70 @@ mod framework {
                     "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
                     &[JValue::Object(&key), JValue::Object(&value)],
                 )?;
-                let title = env.new_string("Поделиться из Свечи")?;
+                let title = env.new_string("Поделиться из Folio")?;
                 let chooser=env.call_static_method("android/content/Intent","createChooser","(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",&[JValue::Object(&intent),JValue::Object(&title)])?.l()?;
                 send(env, activity, &chooser)
+            }
+            Request::Install(path) => {
+                let loader = env
+                    .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                    .l()?;
+                let name = env.new_string("com.maxim.svecha.rust.Updater")?;
+                let class = env
+                    .call_static_method(
+                        "java/lang/Class",
+                        "forName",
+                        "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                        &[
+                            JValue::Object(&name),
+                            JValue::Bool(0),
+                            JValue::Object(&loader),
+                        ],
+                    )?
+                    .l()?;
+                let class = JClass::from(class);
+                let jpath = env.new_string(path)?;
+                env.call_static_method(
+                    &class,
+                    "install",
+                    "(Landroid/app/Activity;Ljava/lang/String;)V",
+                    &[JValue::Object(activity), JValue::Object(&jpath)],
+                )?;
+                Ok(Dispatch::Started)
+            }
+            Request::Extras { goal, quote, title, meta } => {
+                let loader = env
+                    .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                    .l()?;
+                let name = env.new_string("com.maxim.svecha.rust.FolioExtras")?;
+                let class = env
+                    .call_static_method(
+                        "java/lang/Class",
+                        "forName",
+                        "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                        &[
+                            JValue::Object(&name),
+                            JValue::Bool(0),
+                            JValue::Object(&loader),
+                        ],
+                    )?
+                    .l()?;
+                let class = JClass::from(class);
+                let jtitle = env.new_string(title)?;
+                let jmeta = env.new_string(meta)?;
+                env.call_static_method(
+                    &class,
+                    "apply",
+                    "(Landroid/app/Activity;ZZLjava/lang/String;Ljava/lang/String;)V",
+                    &[
+                        JValue::Object(activity),
+                        JValue::Bool(u8::from(*goal)),
+                        JValue::Bool(u8::from(*quote)),
+                        JValue::Object(&jtitle),
+                        JValue::Object(&jmeta),
+                    ],
+                )?;
+                Ok(Dispatch::Started)
             }
         }
     }

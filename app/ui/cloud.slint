@@ -1,27 +1,70 @@
-import {Button, LineEdit, ScrollView} from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Btn, Chip, SearchField, BookLoader, Ui, Icon } from "theme.slint";
+
+// Облако по макету v3: подписи полей, показ пароля, статус карточкой.
 export component CloudPanel inherits ScrollView {
-    in property <string> info; in property <bool> available; in property <bool> busy;
-    in property <bool> signed; in property <bool> reviewed; in property <color> ink;
-    callback login(string,string,bool);callback act(int);callback back();
-    VerticalLayout {spacing:6px;
-        Text{text:"Аккаунт Свечи";font-weight:700;font-size:20px;color:root.ink;}
-        Text{text:"Синхронизация только вручную. В облако отправляются позиции чтения, закладки, цитаты, коллекции, статистика и настройки, но не тексты книг. Сеанс хранится до выхода из приложения.";wrap:word-wrap;color:root.ink;}
-        Text{text:root.info;wrap:word-wrap;color:root.ink;}
-        if !root.signed && root.available:VerticalLayout {
-            email:=LineEdit{placeholder-text:"Электронная почта";}
-            pass:=LineEdit{placeholder-text:"Пароль";input-type:password;}
-            HorizontalLayout{Button{text:"Войти";enabled:!root.busy && pass.text!="";clicked=>{root.login(email.text,pass.text,false);pass.text="";}}
-                Button{text:"Регистрация";enabled:!root.busy && pass.text!="";clicked=>{root.login(email.text,pass.text,true);pass.text="";}}}
+    in property <string> info;
+    in property <bool> available;
+    in property <bool> busy;
+    in property <bool> signed;
+    in property <bool> reviewed;
+    callback login(string,string,bool);
+    callback act(int);
+    callback back();
+    private property <bool> show-pass;
+    VerticalLayout { spacing: 10px; alignment: start;
+        HorizontalLayout { spacing: 10px;
+            VerticalLayout { alignment: center; Icon { kind: 18; tint: Ui.warm-ink; } }
+            Text { text: "Аккаунт Folio"; font-weight: 700; font-size: 20px;
+                color: Ui.ink; vertical-alignment: center; }
         }
-        if root.signed:VerticalLayout {
-            Button{text:"Посмотреть состояние облака";enabled:!root.busy;clicked=>{root.act(0);}}
-            if root.reviewed:Text{text:"Объединение сохраняет локальные настройки и записи с обоих устройств. Удаления с другого устройства не распространяются.";wrap:word-wrap;color:root.ink;}
-            Button{text:"Объединить на телефоне";enabled:root.reviewed&&!root.busy;clicked=>{root.act(1);}}
-            Button{text:"Отправить объединение в облако";enabled:root.reviewed&&!root.busy;clicked=>{root.act(2);}}
-            Button{text:"Забыть сеанс на телефоне";enabled:!root.busy;clicked=>{root.act(3);}}
+        Text { wrap: word-wrap; color: Ui.soft; font-size: 14px;
+            text: "Синхронизация автоматическая: при входе и после изменений, когда есть сеть. Сессия сохраняется на телефоне. В облако уходят позиции чтения, закладки, цитаты, коллекции, статистика и настройки, но не тексты книг. Удаления с другого устройства не распространяются."; }
+        Rectangle { background: Ui.surf; border-radius: 16px;
+            border-width: 1px; border-color: Ui.line;
+            HorizontalLayout { padding: 14px; spacing: 14px;
+                if root.busy: BookLoader { }
+                Text { text: root.info; wrap: word-wrap; color: Ui.ink;
+                    horizontal-stretch: 1; vertical-alignment: center; } }
         }
-        Button{text:"Вернуть локальную копию до объединения…";enabled:!root.busy;clicked=>{confirm.visible=true;}}
-        confirm:=Button{visible:false;text:"Подтверждаю восстановление";clicked=>{root.act(4);self.visible=false;}}
-        Button{text:"Назад";clicked=>{root.back();}}
+        if !root.signed && root.available: VerticalLayout { spacing: 8px;
+            Text { text: "Электронная почта"; color: Ui.soft; font-size: 13px; }
+            email := SearchField { placeholder: "you@example.com";
+                icon: 0; }
+            Text { text: "Пароль"; color: Ui.soft; font-size: 13px; }
+            HorizontalLayout { spacing: 8px;
+                pass := SearchField { placeholder: "Пароль";
+                    horizontal-stretch: 1; icon: 0; clearable: false;
+                    password: !root.show-pass; }
+                Chip { text: root.show-pass ? "Скрыть" : "Показать";
+                    on: root.show-pass;
+                    clicked => { root.show-pass = !root.show-pass; } }
+            }
+            Btn { primary: true; text: "Войти";
+                enabled: !root.busy && pass.text != "" && email.text != "";
+                clicked => { root.login(email.text, pass.text, false); pass.text = ""; } }
+            Btn { text: "Создать аккаунт";
+                enabled: !root.busy && pass.text != "" && email.text != "";
+                clicked => { root.login(email.text, pass.text, true); pass.text = ""; } }
+        }
+        if root.signed: VerticalLayout { spacing: 8px;
+            Btn { primary: true; text: "Синхронизировать сейчас";
+                enabled: !root.busy; clicked => { root.act(5); } }
+            Btn { text: "Посмотреть состояние облака";
+                enabled: !root.busy; clicked => { root.act(0); } }
+            if root.reviewed: Text { wrap: word-wrap; color: Ui.soft;
+                text: "Объединение сохраняет локальные настройки и записи с обоих устройств."; }
+            Btn { text: "Объединить на телефоне";
+                enabled: root.reviewed && !root.busy; clicked => { root.act(1); } }
+            Btn { text: "Отправить объединение в облако";
+                enabled: root.reviewed && !root.busy; clicked => { root.act(2); } }
+            Btn { text: "Выйти и удалить сессию с телефона";
+                enabled: !root.busy; clicked => { root.act(3); } }
+        }
+        Btn { text: "Вернуть локальную копию до объединения…";
+            enabled: !root.busy; clicked => { confirm.visible = true; } }
+        confirm := Btn { visible: false; text: "Подтверждаю восстановление";
+            clicked => { root.act(4); self.visible = false; } }
+        Btn { text: "Назад"; clicked => { root.back(); } }
     }
 }

@@ -37,10 +37,16 @@ fn titles(a: &App) -> std::collections::BTreeMap<String, String> {
         .map(|e| (e.id, e.title))
         .collect()
 }
-fn views(a: &App, u: &AppWindow) {
+fn views(a: &mut App, u: &AppWindow) {
     u.set_volume_pages(d::volume_pages(&a.lib));
     let cols = d::collections(&a.lib);
-    u.set_groups(strings(cols.keys().cloned()));
+    u.set_groups(ModelRc::from(Rc::new(VecModel::from(
+        cols.iter().map(|(name, ids)| GroupItem {
+            name: name.clone().into(),
+            count: ids.len() as i32,
+            cover: cover_image(ids.first().map(String::as_str).unwrap_or("")),
+        }).collect::<Vec<_>>(),
+    ))));
     let ts = titles(a);
     let name = u.get_group().to_string();
     let ids = cols.get(&name);
@@ -50,18 +56,25 @@ fn views(a: &App, u: &AppWindow) {
             .map(|id| ts.get(id).unwrap_or(id).clone()),
     ));
     let quotes = d::quotes(&a.lib);
-    u.set_quotes(strings(quotes.iter().map(|q| {
-        format!(
-            "{} · {}{}",
-            ts.get(&q.id).unwrap_or(&q.id),
-            q.text,
-            if q.note.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", q.note)
-            }
-        )
-    })));
+    let needle = norm(a.quote_query.trim());
+    let visible: Vec<usize> = quotes.iter().enumerate()
+        .filter(|(_, q)| needle.is_empty() || norm(&format!("{} {} {}",
+            ts.get(&q.id).cloned().unwrap_or_default(), q.text, q.note))
+            .contains(&needle))
+        .map(|(i, _)| i).collect();
+    a.quote_indices = visible.clone();
+    u.set_quotes(ModelRc::from(Rc::new(VecModel::from(
+        visible.iter().map(|&i| &quotes[i]).map(|q| QuoteItem {
+            cover: cover_image(&q.id),
+            text: format!(
+                "{} · {}{}",
+                ts.get(&q.id).unwrap_or(&q.id),
+                q.text,
+                if q.note.is_empty() { String::new() }
+                else { format!(" — {}", q.note) }
+            ).into(),
+        }).collect::<Vec<_>>(),
+    ))));
     let deck = d::deck(&a.lib);
     let i = (u.get_card_index().max(0) as usize).min(deck.len().saturating_sub(1));
     u.set_card_index(i as i32);
@@ -93,7 +106,49 @@ fn views(a: &App, u: &AppWindow) {
         .join("\n");
     let goal = d::goal(&a.lib);
     u.set_goal(goal as i32);
-    u.set_stats(format!("Сегодня: {} из {} мин\nДней подряд: {} · дочитано книг: {}\nВсего: {} мин\n\nПоследние семь дней\n{}",secs(0)/60,goal,streak,a.lib.finished.len(),d::total_seconds(&a.lib)/60,week).into());
+    u.set_stats_today((secs(0) / 60) as i32);
+    u.set_stats_line(format!("Дней подряд: {streak}\nДочитано книг: {}\nВсего: {} мин",
+        a.lib.finished.len(), d::total_seconds(&a.lib) / 60).into());
+    let peak = (0..7).map(|i| secs(i)).max().unwrap_or(0).max(goal * 60).max(60);
+    u.set_week_bars(ModelRc::from(Rc::new(VecModel::from(
+        (0..7).rev().map(|i| (secs(i) * 100 / peak) as i32).collect::<Vec<_>>()))));
+    u.set_week_labels(strings((0..7).rev().map(|i| {
+        ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+            [day(i).weekday().num_days_from_monday() as usize].to_owned()
+    })));
+    // Календарь месяца барами: высота — минуты дня относительно цели.
+    let first = today.with_day(1).unwrap_or(today);
+    let next_month = if today.month() == 12 {
+        chrono::NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
+    }.unwrap_or(today);
+    let days_in_month = (next_month - first).num_days().clamp(28, 31) as u32;
+    u.set_month_label(format!("МЕСЯЦ · {}",
+        ["январь","февраль","март","апрель","май","июнь","июль","август",
+         "сентябрь","октябрь","ноябрь","декабрь"]
+            [(today.month() - 1) as usize]).to_uppercase().into());
+    u.set_month_bars(ModelRc::from(Rc::new(VecModel::from(
+        (1..=days_in_month).map(|day| {
+            if day > today.day() { return 0; }
+            let date = first.with_day(day).unwrap_or(today);
+            let secs = d::seconds(&a.lib, &date.format("%Y-%m-%d").to_string());
+            ((secs * 100) / (goal * 60).max(60)).min(100) as i32
+        }).collect::<Vec<_>>()))));
+    u.set_stats_books(strings(d::book_seconds(&a.lib).into_iter().take(6)
+        .map(|(id, secs)| {
+            let pct = a.lib.progress.get(&id)
+                .map(|p| (p.fraction * 100.).round() as i32).unwrap_or(0);
+            format!("{} · {} мин · {}%",
+                ts.get(&id).cloned().unwrap_or(id), secs / 60, pct)
+        })));
+    let ach = d::achievements(&a.lib, a.lib.finished.len(), streak as u64,
+        secs(0) / 60, goal);
+    u.set_achievements(ModelRc::from(Rc::new(VecModel::from(
+        ach.into_iter().map(|(label, done)| AchItem {
+            label: label.into(), done,
+        }).collect::<Vec<_>>()))));
+    u.set_stats(format!("Последние семь дней\n{week}").into());
 }
 pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
     macro_rules! cb {($name:ident, |$a:ident, $u:ident $(,$arg:ident)*| $body:block)=>{{
@@ -110,7 +165,35 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
     });
     cb!(on_show_study, |a, u, p| {
         u.set_panel(p);
+        if p == 10 {
+            // Заработанные достижения фиксируются и не сгорают.
+            let today = Local::now();
+            let secs = d::seconds(&a.lib, &today.format("%Y-%m-%d").to_string());
+            let streak = {
+                let day = |i: u64| today.date_naive()
+                    .checked_sub_days(Days::new(i)).unwrap_or(today.date_naive());
+                let secs = |i: u64| d::seconds(&a.lib,
+                    &day(i).format("%Y-%m-%d").to_string());
+                (if secs(0) >= 60 { 0 } else { 1 }..366u64)
+                    .take_while(|i| secs(*i) >= 60).count() as u64
+            };
+            let ach = d::achievements(&a.lib, a.lib.finished.len(), streak,
+                secs / 60, d::goal(&a.lib));
+            if d::record_achievements(&mut a.lib, &ach,
+                &today.format("%Y-%m-%d").to_string()).unwrap_or(false) {
+                a.persist(&u);
+            }
+        }
         views(a, &u);
+    });
+    cb!(on_share_report, |a, u| {
+        let year = Local::now().year();
+        let text = format!(
+            "Мой читательский год в Folio: {} минут чтения в {year} году. За всё время: {} минут, дочитано книг: {}.",
+            d::year_seconds(&a.lib, year) / 60,
+            d::total_seconds(&a.lib) / 60,
+            a.lib.finished.len());
+        u.invoke_external(true, text.into());
     });
     cb!(on_select_excerpt, |a, u, start, end| {
         if a.reader.is_some() {
@@ -171,9 +254,11 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
                     u.set_panel(0);
                 }
                 6 => {
+                    let real = a.quote_indices.get(index as usize).copied()
+                        .unwrap_or(index as usize);
                     let q = d::quotes(&a.lib)
                         .into_iter()
-                        .nth(index as usize)
+                        .nth(real)
                         .ok_or("Цитата не найдена")?;
                     if let Some(e) = entries(&a.lib).into_iter().find(|e| e.id == q.id) {
                         u.set_panel(0);
@@ -198,7 +283,11 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
                     }
                     return Ok(());
                 }
-                7 => d::unquote(&mut a.lib, index as usize)?,
+                7 => {
+                    let real = a.quote_indices.get(index as usize).copied()
+                        .unwrap_or(index as usize);
+                    d::unquote(&mut a.lib, real)?;
+                }
                 8 => {
                     d::card(&mut a.lib, &key, &value, now())?;
                     u.set_panel(0);
@@ -238,11 +327,35 @@ pub(super) fn connect(ui: &AppWindow, app: Rc<RefCell<App>>) {
     cb!(on_reading_tick, |a, u| {
         if active() && u.get_section() == 4 && u.get_panel() == 0 {
             let day = Local::now().format("%Y-%m-%d").to_string();
-            if let Err(e) = d::tick(&mut a.lib, &day, 15) {
+            let book_id = a.reader.as_ref().map(|r| r.id.clone())
+                .unwrap_or_default();
+            let _ = d::tick_book(&mut a.lib, &book_id, 60);
+            if let Err(e) = d::tick(&mut a.lib, &day, 60) {
                 u.set_status(e.into());
             } else {
                 a.persist(&u);
             }
+        }
+    });
+    cb!(on_quote_filter, |a, u, q| {
+        a.quote_query = q.into();
+        views(a, &u);
+    });
+    cb!(on_chapter_note_save, |a, u, text| {
+        let Some(r) = &a.reader else {
+            u.set_status("Сначала откройте книгу".into());
+            return;
+        };
+        let (id, chapter) = (r.id.clone(), r.position.chapter);
+        match d::set_chapter_note(&mut a.lib, &id, chapter, &text) {
+            Ok(()) => {
+                u.set_chapter_note(d::chapter_note(&a.lib, &id, chapter).into());
+                a.persist(&u);
+                u.set_status(if text.trim().is_empty() {
+                    "Заметка к главе удалена"
+                } else { "Заметка к главе сохранена" }.into());
+            }
+            Err(e) => u.set_status(e.into()),
         }
     });
 }

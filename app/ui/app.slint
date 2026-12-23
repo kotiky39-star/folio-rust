@@ -1,271 +1,1321 @@
+import { Btn, Chip, SearchField, SetRow, NavBtn, Toggle, Icon, ProgBar, BookLoader, Ui } from "theme.slint";
 import { CloudPanel } from "cloud.slint";
 import { ReaderPrefs } from "reader_prefs.slint";
-import { Button, ComboBox, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
+import { ListView, ScrollView, TextEdit, Palette } from "std-widgets.slint";
 
-export struct BookItem { title: string, meta: string, cover: image, progress: int }
+export struct BookItem { title: string, author: string, meta: string, cover: image, progress: int }
+export struct BookRow { a: BookItem, b: BookItem, c: BookItem, n: int }
+export struct GroupItem { name: string, count: int, cover: image }
+export struct QuoteItem { text: string, cover: image }
+export struct AchItem { label: string, done: bool }
+
+// Пустое состояние макета: halftone-сцена, подсказка, путь дальше.
+component EmptyState inherits VerticalLayout {
+    in property <string> hint;
+    alignment: start; spacing: 12px;
+    Rectangle { height: 120px; border-radius: 20px; clip: true;
+        background: Ui.light ? #ece7db : #141415;
+        Image { source: @image-url("halftone.png"); image-fit: cover;
+            width: parent.width; height: parent.height;
+            opacity: Ui.light ? 0.3 : 0.45; }
+        if !Ui.light: Rectangle { width: parent.width; height: parent.height;
+            background: @linear-gradient(180deg, #14141566 0%,
+                #14141500 45%, #141415e6 100%); }
+    }
+    Text { text: root.hint; color: Ui.soft; wrap: word-wrap;
+        horizontal-alignment: center; }
+}
 
 component Paper inherits Rectangle {
     in property <string> content;
     in property <color> ink;
     in property <int> point;
-    in property <bool> serif; callback selection(int,int);
+    callback selection(int,int);
     in property <bool> flow;
     in property <int> face;
     in property <int> warmth;
+    in property <int> leading;
     in property <float> ratio;
     callback scroll(float);
     callback geometry(bool,float);
-    property <length> span: max(0px,scroller.content-height - scroller.visible-height);
-    function restore() {scroller.content-y = root.flow ? -root.span * root.ratio : 0px;}
-    changed content => {root.restore();}
-    changed ratio => {if root.flow{root.restore();}}
-    changed span => {root.restore();root.geometry(root.span>1px,root.span>1px?scroller.visible-height / root.span * 0.85:1.0);}
-    init => {root.restore();}
+    property <length> span: max(0px, scroller.content-height - scroller.visible-height);
+    function restore() { scroller.content-y = root.flow ? -root.span * root.ratio : 0px; }
+    changed content => { root.restore(); }
+    changed ratio => { if root.flow { root.restore(); } }
+    changed span => { root.restore();
+        root.geometry(root.span > 1px, root.span > 1px ? scroller.visible-height / root.span * 0.85 : 1.0); }
+    init => { root.restore(); }
     background: transparent;
     scroller := ScrollView {
         content-width: self.width;
-        scrolled => {if root.flow && root.span>1px {root.scroll(clamp(-self.content-y / root.span,0,1));}}
-        TextInput {text:root.content; read-only:true; single-line:false;
-            changed cursor-position-byte-offset=>{root.selection(self.cursor-position-byte-offset,self.anchor-position-byte-offset);}
-            changed anchor-position-byte-offset=>{root.selection(self.cursor-position-byte-offset,self.anchor-position-byte-offset);}
-            color:root.ink; width:scroller.visible-width;wrap:word-wrap;
-            font-size:(root.point+(root.face==3?3:0))*1px;
-            font-family:root.face==2?"monospace":root.face==1?"sans-serif":"serif";
+        scrolled => { if root.flow && root.span > 1px {
+            root.scroll(clamp(-self.content-y / root.span, 0, 1)); } }
+        TextInput { text: root.content; read-only: true; single-line: false;
+            changed cursor-position-byte-offset => {
+                root.selection(self.cursor-position-byte-offset, self.anchor-position-byte-offset); }
+            changed anchor-position-byte-offset => {
+                root.selection(self.cursor-position-byte-offset, self.anchor-position-byte-offset); }
+            color: root.ink; width: scroller.visible-width; wrap: word-wrap;
+            font-size: (root.point + (root.face == 3 ? 3 : 0)) * 1px;
+            line-height-factor: root.leading / 135.0;
+            font-family: root.face == 2 ? "monospace" : root.face == 1 ? "sans-serif" : "serif";
         }
     }
-    Rectangle{background:#eeb76e;opacity:root.warmth/100.0;}
-
+    Rectangle { background: #eeb76e; opacity: root.warmth / 100.0; }
 }
 
 export component AppWindow inherits Window {
-    title: "Свеча"; preferred-width: 410px; preferred-height: 740px;
-    in property <int> origin-tab; in property <bool> volume-pages; callback volume-toggle(bool);
+    title: "Folio"; preferred-width: 410px; preferred-height: 740px;
+    in property <int> origin-tab; in property <bool> volume-pages;
+    callback volume-toggle(bool);
     in property <bool> flow;
-    in property <int> face; in property <int> warmth;
+    in property <int> face; in property <int> warmth; in property <int> leading: 165;
+    in property <int> warmth-effective;
+    in property <int> autoscroll; in-out property <bool> autoscroll-paused;
+    in property <int> wpm: 180;
+    in property <bool> tap-swap; in property <bool> tap-lock;
+    in property <bool> warm-auto;
+    in property <int> chapter-pct; in property <string> reader-eta;
+    callback reader-leading(int);
+    callback autoscroll-set(int); callback wpm-set(int);
+    callback tap-swap-toggle(); callback tap-lock-toggle();
+    callback warm-auto-toggle(); callback autoscroll-tick();
+    callback seek-chapter(float);
+    Timer { interval: 100ms;
+        running: root.section == 4 && root.panel == 0 && root.flow
+            && root.autoscroll > 0 && !root.autoscroll-paused
+            && !root.translated;
+        triggered => { root.autoscroll-tick(); } }
     in-out property <bool> focus-reading;
     in property <float> flow-ratio;
-    in-out property <float> flow-unit:1;
-    in-out property <bool> flow-has-range:true;
+    in-out property <float> flow-unit: 1;
+    in-out property <bool> flow-has-range: true;
     in property <string> reader-id;
     in property <int> sleep-minutes;
-    callback reader-style(bool,int,int); callback flow-scroll(float); callback reader-sleep(int); callback cancel-reader-sleep();
-    changed section=>{if root.section!=4{root.cancel-reader-sleep();root.focus-reading=false;}}
-    changed reader-id=>{root.cancel-reader-sleep();root.focus-reading=false;}
+    callback reader-style(bool,int,int); callback flow-scroll(float);
+    callback reader-sleep(int); callback cancel-reader-sleep();
+    changed section => { if root.section != 4 {
+        root.cancel-reader-sleep(); root.focus-reading = false; } }
+    changed reader-id => { root.cancel-reader-sleep(); root.focus-reading = false; }
+    changed theme-idx => {
+        Ui.light = root.theme-idx != 0;
+        Palette.color-scheme = root.theme-idx == 0 ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        Ui.accent = root.accent-idx;
+        Ui.light = root.theme-idx != 0;
+        Palette.color-scheme = root.theme-idx == 0 ? ColorScheme.dark : ColorScheme.light;
+    }
+    property <float> wave;
     in-out property <int> section; // 0 shelf / 1 catalog / 2 bookmarks / 3 settings / 4 reader
-    in-out property <int> panel; // 0 main / 1 search / 2 annotation / 3 import / 4 backup
+    in-out property <int> panel;
     in property <[BookItem]> books;
+    in property <[BookRow]> grid-rows; in-out property <bool> grid-view: true;
+    in property <string> continue-label; callback open-continue();
+    in property <image> continue-cover; in property <string> continue-title;
+    in property <string> continue-meta; in property <int> continue-pct;
+    in property <image> daily-cover; in property <string> daily-author;
+    in property <string> continue-author; in property <string> daily-meta;
+    in property <int> shelf-total; in property <int> shelf-opened;
+    in property <int> shelf-finished;
+    in property <string> sync-label; in property <string> offline-info;
+    in property <bool> offline-mode;
+    callback offline-toggle(); callback check-update(); callback update-poll();
+    in property <string> update-label: "Проверить обновление · Folio 0.7.1";
+    in property <bool> update-busy;
+    Timer { interval: 400ms; running: root.update-busy;
+        triggered => { root.update-poll(); } }
+    in property <string> card-title; in property <string> card-meta;
+    in property <string> card-desc;
+    in property <string> card-progress; in property <string> card-offline;
+    in property <image> card-cover; in property <bool> card-starred;
+    in property <bool> card-downloaded; in property <bool> card-following;
+    in property <bool> card-deletable; in property <[string]> card-chips;
+    in property <[string]> card-similar;
+    callback card-read(); callback card-star(); callback card-download();
+    callback card-author();
+    callback card-follow(); callback card-delete(); callback pick-similar(int);
+    in property <bool> translated; in property <bool> parallel;
+    in property <bool> translate-busy;
+    callback toggle-translate(); callback translate-word(); callback translate-poll();
+    in property <string> dict-text; callback quotes-export();
+    Timer { interval: 250ms; running: root.translate-busy;
+        triggered => { root.translate-poll(); } }
     in property <[string]> marks;
     in property <[string]> matches;
     in property <[string]> chapter-names;
     in property <int> chapter-index;
+    in property <string> chapter-label;
+    in property <int> reader-pct;
     in property <string> summary; in property <string> daily;
-    in property <string> title-text; in property <string> page-text; in property <string> page-label;
-    in property <bool> marked; in property <bool> starred; in property <bool> can-next; in property <bool> can-prev;
-    in property <int> font-size-px: 18; in property <int> edge: 12; in property <bool> serif;
+    in property <string> title-text; in property <string> page-text;
+    in property <string> page-label;
+    in property <bool> marked; in property <bool> starred;
+    in property <bool> can-next; in property <bool> can-prev;
+    in property <int> font-size-px: 18; in property <int> edge: 12;
+    in property <bool> serif;
     in property <int> theme-idx; in-out property <string> note;
-    in-out property <string> status; in-out property <string> input-text; in-out property <string> import-title;
-    private property <string> query; private property <int> genre; private property <int> sorting;
-    private property <color> paper: theme-idx == 1 ? #f5f5ee : theme-idx == 2 ? #eee0c3 : #171817;
-    private property <color> ink: theme-idx == 0 ? #ecebe3 : #282726;
-    private property <color> soft: theme-idx == 0 ? #b7b7ad : #51534a;
-    private property <color> card: theme-idx == 0 ? #242623 : theme-idx == 1 ? #e8e9df : #e5d3b1;
+    in property <int> accent-idx; in property <bool> theme-auto;
+    in property <bool> motion: true; in property <string> greeting: "ДОБРЫЙ ВЕЧЕР";
+    in-out property <bool> onboard;
+    callback accent-set(int); callback theme-auto-toggle(); callback theme-set(int);
+    callback motion-toggle(); callback theme-tick();
+    callback onboard-done(int); callback onboard-show();
+    changed accent-idx => { Ui.accent = root.accent-idx; }
+    Timer { interval: 60s; running: root.theme-auto || root.warm-auto;
+        triggered => { root.theme-tick(); } }
+    in-out property <string> status; in-out property <string> input-text;
+    in-out property <string> query; private property <int> genre;
+    private property <int> sorting;
+    in property <[string]> recents; in property <int> result-count;
+    callback find-all(string); callback remember-search(string);
+    private property <color> paper: theme-idx == 1 ? #f4f1ea
+        : theme-idx == 2 ? #eadfc8 : #101011;
     background: root.paper;
-    callback nav(int); callback pick(int); callback open-day(); callback filter(string,int,int);
-    callback turn(bool); callback chapter(int); callback find(string); callback pick-hit(int);
-    callback toggle-mark(string); callback delete-mark(int); callback pick-mark(int); callback toggle-star();
-    callback prefs(int,int,bool,int); callback add-book(string,string); callback backup(bool); callback restore(string);
+    callback nav(int); callback pick(int); callback open-day();
+    callback filter(string,int,int);
+    callback turn(bool); callback chapter(int); callback find(string);
+    callback pick-hit(int);
+    callback toggle-mark(string); callback delete-mark(int); callback pick-mark(int);
+    callback toggle-star();
+    callback prefs(int,int,bool,int); callback backup(bool); callback restore(string);
+    callback clear-cache(); callback reminders-toggle(int);
+    in property <bool> remind-goal; in property <bool> remind-quote;
 
-    in property <[string]> groups; in-out property <string> group; in property <[string]> group-books;
-    in property <[string]> quotes; in-out property <string> excerpt;
-    in property <int> card-total; in-out property <int> card-index; in-out property <bool> flipped;
-    in property <string> card-front; in property <string> card-back; in property <string> stats; in property <int> goal;
-    callback show-study(int); callback reading-tick(); callback select-excerpt(int,int); callback study-action(int,string,string,int);
-    Timer {interval:15s;running:root.section==4 && root.panel==0;triggered=>{root.reading-tick();}}
-    in property <[string]> online-rows; in property <string> online-info; in property <bool> online-busy;
-    in property <bool> online-can-download; in property <int> online-selected; in property <string> online-url; in property <string> online-pdf; callback external(bool,string);
-    callback online-search(int,string); callback online-get(int); callback online-pick(int); callback online-poll();
-    Timer{interval:125ms;running:root.online-busy;triggered=>{root.online-poll();}}
-    in property <string> cloud-info; in property <bool> cloud-available; in property <bool> cloud-busy;
+    in property <[GroupItem]> groups; in-out property <string> group;
+    in property <[string]> group-books;
+    in property <[QuoteItem]> quotes; in-out property <string> excerpt;
+    in property <int> card-total; in-out property <int> card-index;
+    in-out property <bool> flipped;
+    in property <string> card-front; in property <string> card-back;
+    in property <string> stats; in property <int> goal;
+    in property <int> stats-today; in property <string> stats-line;
+    in property <[int]> week-bars; in property <[string]> week-labels;
+    in property <[AchItem]> achievements;
+    callback show-study(int); callback reading-tick();
+    callback select-excerpt(int,int); callback study-action(int,string,string,int);
+    callback share-report();
+    Timer { interval: 60s; running: root.section == 4 && root.panel == 0;
+        triggered => { root.reading-tick(); } }
+    in-out property <string> quote-query;
+    callback quote-filter(string);
+    in property <[int]> month-bars; in property <string> month-label;
+    in property <[string]> stats-books;
+    in-out property <string> chapter-note;
+    callback chapter-note-save(string);
+    in property <string> autobackup-label;
+    callback autobackup-restore();
+    property <float> pulse;
+    Timer { interval: 120ms; running: root.online-busy;
+        triggered => { root.pulse += 0.35; } }
+    in property <[string]> online-rows; in property <string> online-info;
+    in property <bool> online-busy;
+    in property <bool> online-can-download; in property <int> online-selected;
+    in property <bool> online-downloading; in property <bool> online-paused;
+    in property <int> online-progress: -1; in property <string> online-progress-label;
+    callback online-cancel(); callback online-pause();
+    in property <string> online-url; in property <string> online-pdf;
+    in-out property <int> provider;
+    callback external(bool,string);
+    callback online-search(int,string); callback online-get(int);
+    callback online-pick(int); callback online-poll();
+    Timer { interval: 125ms; running: root.online-busy;
+        triggered => { root.online-poll(); } }
+    in property <string> cloud-info; in property <bool> cloud-available;
+    in property <bool> cloud-busy;
     in property <bool> cloud-session; in property <bool> cloud-reviewed;
-    callback cloud-login(string,string,bool); callback cloud-action(int); callback cloud-poll();
-    Timer{interval:125ms;running:root.cloud-busy;triggered=>{root.cloud-poll();}}
+    callback cloud-login(string,string,bool); callback cloud-action(int);
+    callback cloud-poll();
+    // Опрос облака нужен только при сессии или идущем запросе.
+    Timer { interval: 2s; running: root.cloud-session || root.cloud-busy;
+        triggered => { root.cloud-poll(); } }
     forward-focus: keys;
     keys := FocusScope {
         capture-key-pressed(e) => {
-            if e.text==Key.Back || e.text==Key.Escape {
-                if root.panel!=0 {root.panel=0; return accept;}
-                if root.section==4 {root.nav(root.origin-tab);return accept;}
-                if root.section!=0 {root.nav(0);return accept;}
+            if e.text == Key.Back || e.text == Key.Escape {
+                if root.panel != 0 { root.panel = 0; return accept; }
+                if root.section == 4 { root.nav(root.origin-tab); return accept; }
+                if root.section != 0 { root.nav(0); return accept; }
             }
-            if root.section==4 && root.panel==0 {
-                if e.text==Key.RightArrow || e.text==Key.PageDown {root.turn(true);return accept;}
-                if e.text==Key.LeftArrow || e.text==Key.PageUp {root.turn(false);return accept;}
+            if root.section == 4 && root.panel == 0 {
+                if e.text == Key.RightArrow || e.text == Key.PageDown {
+                    root.turn(true); return accept; }
+                if e.text == Key.LeftArrow || e.text == Key.PageUp {
+                    root.turn(false); return accept; }
             }
             return reject;
         }
+    }
+    // Волна сцены — только на полке, медленно, одним слоем в одну сторону.
+    Timer { interval: 250ms;
+        running: root.motion && root.section == 0 && root.panel == 0 && root.theme-idx == 0;
+        triggered => { root.wave += 0.02; } }
+    if root.theme-idx == 0 && root.section == 0 && root.panel == 0: Image {
+        source: @image-url("halftone.png"); image-fit: cover;
+        x: -8px + 3px * sin(root.wave * 1deg); y: 0;
+        width: parent.width + 16px; height: 300px; opacity: 0.55; }
+    // Сцена растворяется в фон книзу и приглушена слева под заголовком и
+    // сверху под статус-баром: кикер не тонет в точках, окно не спорит.
+    if root.theme-idx == 0 && root.section == 0 && root.panel == 0: Rectangle {
+        y: 0; height: 300px;
+        background: @linear-gradient(180deg, #101011cc 0%, #10101159 34%,
+            #1010111a 58%, #101011 96%); }
+    if root.theme-idx == 0 && root.section == 0 && root.panel == 0: Rectangle {
+        y: 0; height: 300px; width: parent.width * 0.78;
+        background: @linear-gradient(90deg, #101011b3 0%, #10101100 100%); }
     VerticalLayout {
-        padding-left: root.edge * 1px; padding-right: root.edge * 1px; padding-top: 12px; padding-bottom: 8px; spacing: 6px;
-        if !(root.focus-reading && root.section==4 && root.panel==0): HorizontalLayout {
-            if root.section == 4: Button { text: "‹"; accessible-label: "Назад на полку"; clicked => { if root.panel != 0 {root.panel = 0;} else {root.nav(root.origin-tab);} } }
-            Text { text: root.section == 4 ? root.title-text : ["Свеча", "Каталог", "Закладки", "Настройки"][root.section];
-                font-size: root.section == 4 ? 18px : 24px; font-weight: 720; color: root.ink; horizontal-stretch: 1;
-                overflow: elide; vertical-alignment: center;}
-            if root.section == 4 && root.panel==0: Button{text:"···";accessible-label:"Цитаты и коллекции";clicked=>{root.show-study(9);}}
-            if root.section == 4: Button { text: root.starred ? "★" : "☆"; accessible-label: "Избранное"; clicked => {root.toggle-star();} }
-        }
-        if root.status != "": HorizontalLayout { Text {text:root.status; color:root.ink; wrap:word-wrap;horizontal-stretch:1;} Button {text:"×"; clicked=>{root.status="";}}}
-        if root.section == 0: VerticalLayout {
-            spacing: 4px; Text{text:root.summary;color:root.soft; font-size:13px;}
-            Button {text:root.daily;clicked=>{root.open-day();}}
-            Text{text:"Продолжить чтение";color:root.ink;font-size:17px;font-weight:700;}
-            if root.books.length == 0: Text {text:"Здесь появятся книги, которые вы открыли.";color:root.soft;wrap:word-wrap;}
-        }
-        if root.section == 1 && root.panel==0: VerticalLayout {
-            Button{text:"Искать в онлайн-библиотеках";clicked=>{root.panel=12;}}
-            spacing:4px;
-            LineEdit {placeholder-text:"Название, автор или жанр";text <=> root.query; edited(v)=>{root.filter(v,root.genre,root.sorting);}}
-            HorizontalLayout {spacing:3px;
-                ComboBox {model:["Все", "Только избранные", "Русская", "Зарубежная", "Рассказ", "Повесть", "Роман", "Сказка", "Импорт"];current-index <=> root.genre;
-                    selected(v)=>{root.filter(root.query,self.current-index,root.sorting);}}
-                ComboBox {model:["Сначала мои","По названию","По автору","Сначала короткие","Сначала длинные"]; current-index <=> root.sorting;
-                    selected(v)=>{root.filter(root.query,root.genre,self.current-index);}}
+        padding-left: root.section == 4 ? root.edge * 1px : 24px;
+        padding-right: root.section == 4 ? root.edge * 1px : 24px;
+        padding-top: root.theme-idx == 0 && root.section == 0
+            && root.panel == 0 ? 118px : 42px;
+        padding-bottom: 14px; spacing: 10px;
+        if !(root.focus-reading && root.section == 4 && root.panel == 0):
+        HorizontalLayout { spacing: 8px;
+            if root.section == 4: Btn { icon: 1; width: 50px;
+                accessible-label: "Назад";
+                clicked => { if root.panel != 0 { root.panel = 0; }
+                    else { root.nav(root.origin-tab); } } }
+            VerticalLayout { horizontal-stretch: 1; spacing: 4px;
+                if root.section != 4 && root.panel == 0: Text {
+                    text: [root.greeting, "БИБЛИОТЕКА", "МЕТКИ", "ЕЩЁ"][root.section];
+                    font-size: 11px; font-weight: 650; letter-spacing: 2px;
+                    color: Ui.soft; }
+                Text { color: Ui.ink; overflow: elide; vertical-alignment: center;
+                    font-size: root.section == 4 ? 18px : 32px;
+                    font-weight: root.section == 4 ? 650 : 680;
+                    letter-spacing: root.section == 4 ? 0px : -0.5px;
+                    text: root.section == 4 ? root.title-text
+                        : root.panel == 18 ? "Книга"
+                        : root.panel == 19 ? "Поиск по текстам"
+                        : root.panel == 20 ? "Оглавление"
+                        : root.panel == 12 ? "Библиотеки"
+                        : root.panel == 17 ? "Облако"
+                        : root.panel == 13 ? "Вид страницы"
+                        : root.panel == 5 ? "Коллекции"
+                        : root.panel == 6 ? root.group
+                        : root.panel == 7 ? "Цитаты"
+                        : root.panel == 8 ? "Карточки слов"
+                        : root.panel == 9 ? "Меню книги"
+                        : root.panel == 10 ? "Статистика"
+                        : root.panel == 4 ? "Резервная копия"
+                        : ["Продолжим?", "Каталог", "Закладки", "Настройки"][root.section]; }
             }
-            if root.books.length == 0: Text{text:"Совпадений нет";color:root.soft;}
+            if root.section == 4 && root.panel == 0: Btn { icon: 5; width: 50px;
+                accessible-label: "Цитаты и коллекции";
+                clicked => { root.show-study(9); } }
+            if root.section == 4: Btn { width: 50px;
+                icon: root.starred ? 3 : 2; accessible-label: "Избранное";
+                clicked => { root.toggle-star(); } }
         }
-        if (root.section == 0 || root.section == 1) && root.panel==0: ListView {
-            vertical-stretch:1; for b[i] in root.books: Rectangle {
-                height:74px;background:mod(i,2)==0?root.card:root.paper;
-                HorizontalLayout {padding:4px;spacing:10px; Image {source:b.cover;width:42px;height:63px;image-fit:contain;}
-                    VerticalLayout{alignment:center;Text{text:b.title;color:root.ink;font-weight:650;overflow:elide;}
-                      Text{text:b.meta;color:root.soft;font-size:12px;overflow:elide;}
-                      if b.progress > 0: Text{text:b.progress+"%";font-size:11px;color:root.soft;}
-                    }}
-                accessible-role:button;accessible-label:b.title;accessible-action-default=>{root.pick(i);}
-                TouchArea{clicked=>{root.pick(i);}}
+        if root.status != "": HorizontalLayout { spacing: 8px;
+            Text { text: root.status; color: Ui.ink; wrap: word-wrap;
+                horizontal-stretch: 1; vertical-alignment: center; }
+            Btn { icon: 6; width: 50px; accessible-label: "Закрыть сообщение";
+                clicked => { root.status = ""; } }
+        }
+        // ---- Полка (макет folio-v3: одна главная карточка, остальное тише) ----
+        if root.section == 0 && root.panel == 0: VerticalLayout {
+            alignment: start; spacing: 12px; vertical-stretch: 0;
+            if root.continue-title != "": Rectangle {
+                height: 140px; border-radius: 20px; clip: true;
+                background: Ui.light ? #ffffff : #19191b;
+                border-width: 1px; border-color: Ui.line;
+                HorizontalLayout { padding: 16px; spacing: 14px;
+                    Rectangle { width: 64px; height: 96px; border-radius: 8px;
+                        clip: true;
+                        Image { source: root.continue-cover; image-fit: cover;
+                            width: parent.width; height: parent.height; } }
+                    VerticalLayout { alignment: center; spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text { text: "ПРОДОЛЖИТЬ · " + root.continue-pct + "%";
+                            color: Ui.warm-ink; font-size: 11px;
+                            font-weight: 650; letter-spacing: 2px; }
+                        Text { text: root.continue-title; color: Ui.ink;
+                            font-family: "serif"; font-size: 20px;
+                            font-weight: 500; overflow: elide; }
+                        Text { text: root.continue-author == ""
+                                ? root.continue-meta
+                                : root.continue-author + " · " + root.continue-meta;
+                            color: Ui.soft; font-size: 13px; overflow: elide; }
+                        Rectangle { height: 6px; }
+                        ProgBar { pct: root.continue-pct; }
+                    }
+                    VerticalLayout { alignment: center;
+                        Rectangle { width: 44px; height: 44px;
+                            border-radius: 22px;
+                            background: Ui.light ? #262624 : #ece9e2;
+                            Icon { kind: 7; x: 12px; y: 10px;
+                                tint: Ui.light ? #f4f1ea : #111111; } } }
+                }
+                accessible-role: button; accessible-label: root.continue-label;
+                accessible-action-default => { root.open-continue(); }
+                TouchArea { clicked => { root.open-continue(); } }
+            }
+            if root.books.length > 0: Text { text: "ЕЩЁ ЧИТАЕШЬ";
+                color: Ui.soft; font-size: 11px; font-weight: 650;
+                letter-spacing: 2px; }
+            if root.books.length == 0: EmptyState {
+                hint: "Здесь появятся книги, которые вы открыли. Начните с каталога или книги дня."; }
+        }
+        // ---- Каталог: шапка (чипы и поиск по макету folio-v3) ----
+        if root.section == 1 && root.panel == 0: VerticalLayout {
+            alignment: start; spacing: 8px; vertical-stretch: 0;
+            ScrollView { height: 40px; content-width: top-row.preferred-width;
+                top-row := HorizontalLayout { spacing: 8px; alignment: start;
+                    Chip { text: root.offline-mode ? "Онлайн (офлайн-режим)"
+                            : "Онлайн-библиотеки";
+                        enabled: !root.offline-mode;
+                        clicked => { root.panel = 12; } }
+                    Chip { text: "Сетка"; on: root.grid-view;
+                        clicked => { root.grid-view = true; } }
+                    Chip { text: "Список"; on: !root.grid-view;
+                        clicked => { root.grid-view = false; } }
+                }
+            }
+            SearchField { placeholder: "Название, автор или жанр";
+                text <=> root.query;
+                edited(v) => { root.filter(v, root.genre, root.sorting); }
+                accepted(v) => { root.remember-search(v); } }
+            if root.query == "" && root.recents.length > 0: ScrollView {
+                height: 40px; content-width: rec-row.preferred-width;
+                rec-row := HorizontalLayout { spacing: 8px; alignment: start;
+                    Text { text: "Недавние:"; color: Ui.soft; font-size: 13px;
+                        vertical-alignment: center; }
+                    for r in root.recents: Chip { text: r;
+                        clicked => { root.query = r;
+                            root.filter(r, root.genre, root.sorting); } }
+                }
+            }
+            ScrollView { height: 40px; content-width: genre-row.preferred-width;
+                genre-row := HorizontalLayout { spacing: 8px; alignment: start;
+                    for name[i] in ["Все", "Избранные", "Русская", "Зарубежная",
+                        "Рассказ", "Повесть", "Роман", "Сказка", "Скачанные",
+                        "Ещё не читал"]: Chip { text: name; on: root.genre == i;
+                        clicked => { root.genre = i;
+                            root.filter(root.query, i, root.sorting); } }
+                }
+            }
+            HorizontalLayout { spacing: 8px;
+                ScrollView { height: 40px; horizontal-stretch: 1;
+                    content-width: sort-row.preferred-width;
+                    sort-row := HorizontalLayout { spacing: 8px;
+                        alignment: start;
+                        for name[i] in ["Сначала мои", "По названию",
+                            "По автору", "Сначала короткие",
+                            "Сначала длинные", "По прогрессу"]:
+                        Chip { text: name; on: root.sorting == i;
+                            clicked => { root.sorting = i;
+                                root.filter(root.query, root.genre, i); } }
+                    }
+                }
+                Rectangle { height: 36px; border-radius: 18px;
+                    border-width: 1px; border-color: Ui.line;
+                    background: Ui.light ? #00000008 : #141415;
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                        Text { text: root.result-count + " кн.";
+                            color: Ui.soft; font-size: 13px;
+                            vertical-alignment: center; } } }
+            }
+            if root.query != "": Btn { text: "Поиск по текстам книг";
+                icon: 12;
+                clicked => { root.remember-search(root.query);
+                    root.find-all(root.query); } }
+            if root.books.length == 0: EmptyState {
+                hint: "Совпадений нет. Попробуйте другое название или поиск по текстам всех книг."; }
+        }
+        if (root.section == 0 || (root.section == 1 && !root.grid-view))
+            && root.panel == 0 && root.books.length > 0: ListView {
+            vertical-stretch: 1;
+            for b[i] in root.books: Rectangle {
+                height: 88px; background: transparent;
+                HorizontalLayout { padding: 8px; spacing: 16px;
+                    Rectangle { width: 48px; height: 72px; border-radius: 6px;
+                        clip: true;
+                        Image { source: b.cover; image-fit: cover;
+                            width: parent.width; height: parent.height; } }
+                    VerticalLayout { alignment: center; spacing: 3px;
+                        horizontal-stretch: 1;
+                        Text { text: b.title; color: Ui.ink; font-weight: 650;
+                            overflow: elide; }
+                        Text { text: b.meta; color: Ui.soft; font-size: 12px;
+                            overflow: elide; }
+                        if b.progress > 0: HorizontalLayout { spacing: 8px;
+                            ProgBar { pct: b.progress; width: 110px; y: 4px; }
+                            Text { text: b.progress + "%"; font-size: 11px;
+                                color: Ui.warm-ink; }
+                        }
+                    }
+                    VerticalLayout { alignment: center;
+                        Icon { kind: 15; tint: Ui.faint; } }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px;
+                    background: Ui.line; }
+                accessible-role: button; accessible-label: b.title;
+                accessible-action-default => { root.pick(i); }
+                TouchArea { clicked => { root.pick(i); } }
             }
         }
-        if root.section == 2 && root.panel==0: VerticalLayout {
-            HorizontalLayout {Button{text:"Коллекции";clicked=>{root.show-study(5);}}Button{text:"Цитаты";clicked=>{root.show-study(7);}}Button{text:"Слова";clicked=>{root.show-study(8);}}}
-            if root.marks.length==0: Text{text:"Во время чтения нажмите «Закладка», чтобы сохранить место.";color:root.soft;wrap:word-wrap;}
-            ListView{vertical-stretch:1;for m[i] in root.marks: HorizontalLayout {
-                Button {text:m;horizontal-stretch:1;clicked=>{root.pick-mark(i);}} Button{text:"×";accessible-label:"Удалить закладку";clicked=>{root.delete-mark(i);}}
-            }}
-        }
-        if root.section==4 && root.panel==0: VerticalLayout {
-            spacing:5px; if !root.focus-reading: ComboBox{model:root.chapter-names;current-index:root.chapter-index;selected(v)=>{root.chapter(self.current-index);}}
-            Paper {content:root.page-text;ink:root.ink;point:root.font-size-px;serif:root.serif;vertical-stretch:1;
-                flow:root.flow;face:root.face;warmth:root.warmth;ratio:root.flow-ratio;
-                selection(a,b)=>{root.select-excerpt(a,b);}scroll(f)=>{root.flow-scroll(f);}
-                geometry(r,u)=>{root.flow-has-range=r;root.flow-unit=u;}
+        // Полка, низ композиции макета: тихая «Книга дня», счётчики и
+        // статус облака своей строкой (не в заголовке секции).
+        if root.section == 0 && root.panel == 0: VerticalLayout {
+            spacing: 12px; vertical-stretch: 0;
+            Rectangle { height: 112px; border-radius: 20px; clip: true;
+                background: Ui.light ? #ffffff : #19191b;
+                border-width: 1px; border-color: Ui.line;
+                HorizontalLayout { padding-left: 16px; padding-right: 16px;
+                    padding-top: 14px; padding-bottom: 14px; spacing: 16px;
+                    Rectangle { width: 56px; height: 84px; border-radius: 6px;
+                        clip: true;
+                        Image { source: root.daily-cover; image-fit: cover;
+                            width: parent.width; height: parent.height; } }
+                    VerticalLayout { alignment: center; spacing: 3px;
+                        horizontal-stretch: 1;
+                        Text { text: "КНИГА ДНЯ"; color: Ui.soft;
+                            font-size: 11px; font-weight: 650;
+                            letter-spacing: 2px; }
+                        Text { text: root.daily; color: Ui.ink;
+                            font-family: "serif"; font-size: 19px;
+                            font-weight: 500; overflow: elide; }
+                        Text { text: root.daily-meta; color: Ui.soft;
+                            font-size: 13px; overflow: elide; }
+                    }
+                    VerticalLayout { alignment: center;
+                        Icon { kind: 15; tint: Ui.faint; } }
+                }
+                accessible-role: button; accessible-label: root.daily;
+                accessible-action-default => { root.open-day(); }
+                TouchArea { clicked => { root.open-day(); } }
             }
-            if root.focus-reading: Button{text:"Показать панели";clicked=>{root.focus-reading=false;}}
-            if !root.focus-reading: Button{text:"Вид страницы · Аа";clicked=>{root.panel=13;}}
-            if !root.focus-reading: Text{text:root.page-label;color:root.soft;horizontal-alignment:center;font-size:12px;}
-            HorizontalLayout {Button{text:"‹";enabled:root.flow?(root.chapter-index>0 || root.flow-ratio>0.00001):root.can-prev;accessible-label:"Предыдущая страница";clicked=>{root.turn(false);}}
-                Button{text:root.marked?"Закладка ✓":"Закладка";clicked=>{root.panel=2;}} Button{text:"Найти";clicked=>{root.panel=1;}}
-                Button{text:"›";enabled:root.flow?(root.chapter-index+1<root.chapter-names.length || (root.flow-has-range && root.flow-ratio<0.99999)):root.can-next;accessible-label:"Следующая страница";clicked=>{root.turn(true);}}}
-        }
-        if root.section==4 && root.panel==1: VerticalLayout {
-            spacing:6px;Text{text:"Поиск по тексту книги";color:root.ink;}
-            HorizontalLayout{hit-query:=LineEdit{placeholder-text:"Слово или фраза";accepted(v)=>{root.find(v);}}Button{text:"Найти";clicked=>{root.find(hit-query.text);}}}
-            if root.matches.length==0: Text{text:"Нет результатов";color:root.soft;}
-            ListView{vertical-stretch:1;for m[i] in root.matches:Button{text:m;clicked=>{root.pick-hit(i);}}}
-            Button{text:"К странице";clicked=>{root.panel=0;}}
-        }
-        if root.section==4 && root.panel==2: VerticalLayout{
-            Text{text:"Заметка к этой странице";color:root.ink;}
-            TextEdit{text <=> root.note;vertical-stretch:1;}
-            Button{text:"Сохранить закладку";enabled:!root.marked||root.note!="";clicked=>{root.toggle-mark(root.note);}}
-            if root.marked: Button{text:"Удалить закладку";clicked=>{root.toggle-mark("");}}
-            Button{text:"Отмена";clicked=>{root.panel=0;}}
-        }
-        if root.section==3 && root.panel==0: ScrollView {
-            vertical-stretch:1;
-            VerticalLayout {spacing:6px;
-                Text{text:"Оформление";color:root.ink;font-weight:700;font-size:18px;}
-                ComboBox{model:["Тёмная","Светлая","Сепия"];current-index:root.theme-idx;selected(v)=>{root.prefs(root.font-size-px,self.current-index,root.serif,root.edge);}}
-                HorizontalLayout{Button{text:"А−";enabled:root.font-size-px>12;clicked=>{root.prefs(root.font-size-px - 1,root.theme-idx,root.serif,root.edge);}}
-                  Text{text:root.font-size-px+" px";color:root.ink;vertical-alignment:center;horizontal-alignment:center;}
-                  Button{text:"А+";enabled:root.font-size-px<36;clicked=>{root.prefs(root.font-size-px + 1,root.theme-idx,root.serif,root.edge);}}}
-                Button{text:root.serif?"Шрифт: с засечками":"Шрифт: без засечек";clicked=>{root.prefs(root.font-size-px,root.theme-idx,!root.serif,root.edge);}}
-                HorizontalLayout{Button{text:"Поля −";enabled:root.edge>4;clicked=>{root.prefs(root.font-size-px,root.theme-idx,root.serif,root.edge - 2);}}
-                    Button{text:"Поля +";enabled:root.edge<32;clicked=>{root.prefs(root.font-size-px,root.theme-idx,root.serif,root.edge + 2);}}}
-                Button{text:root.volume-pages?"Кнопки громкости: листают в читалке":"Кнопки громкости: обычный звук";clicked=>{root.volume-toggle(!root.volume-pages);}}
-                Button{text:"Вид страницы и прокрутка";clicked=>{root.panel=13;}}
-                Button{text:"Статистика чтения";clicked=>{root.show-study(10);}}
-                Button{text:"Аккаунт и облако";clicked=>{root.panel=17;}}
-                Text{text:"Мои данные";color:root.ink;font-weight:700;font-size:18px;}
-                Button{text:"Добавить книгу из текста";clicked=>{root.input-text="";root.panel=3;}}
-                Button{text:"Резервная копия";clicked=>{root.input-text="";root.panel=4;}}
+            Rectangle { border-radius: 20px; clip: true;
+                background: Ui.light ? #ffffff : #19191b;
+                border-width: 1px; border-color: Ui.line;
+                VerticalLayout { padding-left: 16px; padding-right: 16px;
+                    padding-top: 14px; padding-bottom: 14px; spacing: 10px;
+                    HorizontalLayout { spacing: 8px;
+                        for stat in [
+                            {n: root.shelf-total, label: "книг в каталоге"},
+                            {n: root.shelf-opened, label: "открыто"},
+                            {n: root.shelf-finished, label: "дочитано"},
+                        ]: VerticalLayout { spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text { text: stat.n; color: Ui.ink;
+                                font-size: 20px; font-weight: 600; }
+                            Text { text: stat.label; color: Ui.soft;
+                                font-size: 12px; overflow: elide; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Ui.line; }
+                    HorizontalLayout { spacing: 10px;
+                        VerticalLayout { alignment: center;
+                            Icon { kind: 18; tint: Ui.faint; } }
+                        Text { text: root.sync-label; color: Ui.soft;
+                            font-size: 13px; vertical-alignment: center;
+                            horizontal-stretch: 1; overflow: elide; }
+                        VerticalLayout { alignment: center;
+                            Icon { kind: 15; tint: Ui.faint; } }
+                    }
+                }
+                accessible-role: button;
+                accessible-label: root.sync-label;
+                accessible-action-default => {
+                    root.nav(3); root.panel = 17; }
+                TouchArea { clicked => { root.nav(3); root.panel = 17; } }
             }
         }
-        if root.section==3 && root.panel==3: VerticalLayout {
-            Text{text:"Вставьте название и текст книги";color:root.ink;}
-            LineEdit{placeholder-text:"Название";text <=> root.import-title;} TextEdit{text <=> root.input-text;vertical-stretch:1;}
-            Button{text:"Сохранить и читать";clicked=>{root.add-book(root.import-title,root.input-text);}}
-            Button{text:"Отмена";clicked=>{root.panel=0;}}
+        if root.section == 1 && root.grid-view && root.panel == 0
+            && root.books.length > 0: ListView {
+            vertical-stretch: 1;
+            for row[r] in root.grid-rows: HorizontalLayout {
+                height: 216px; spacing: 10px; padding: 4px;
+                for cell[col] in [row.a, row.b, row.c]: Rectangle {
+                    horizontal-stretch: 1; background: transparent;
+                    if col < row.n: VerticalLayout { spacing: 4px; alignment: start;
+                        Rectangle { width: 104px; height: 156px;
+                            border-radius: 10px; clip: true;
+                            Image { source: cell.cover; image-fit: cover;
+                                width: parent.width; height: parent.height; } }
+                        Text { text: cell.title; color: Ui.ink; font-size: 13px;
+                            font-weight: 600; overflow: elide; }
+                        Text { text: cell.author; color: Ui.soft; font-size: 12px;
+                            overflow: elide; }
+                        if cell.progress > 0: ProgBar { pct: cell.progress;
+                            width: 104px; }
+                    }
+                    if col < row.n: TouchArea {
+                        clicked => { root.pick(r * 3 + col); } }
+                }
+            }
         }
-        if root.section==3 && root.panel==4: VerticalLayout{
-            Text{text:"Скопируйте JSON для резервной копии. Восстановление заменит текущую библиотеку.";color:root.ink;wrap:word-wrap;}
-            TextEdit{text <=> root.input-text;vertical-stretch:1;}
-            Button{text:"Копия Folio Rust";clicked=>{root.backup(false);}}
-            Button{text:"Совместимая копия Свечи v2";clicked=>{root.backup(true);}}
-            Button{text:"Заменить библиотеку из JSON";enabled:root.input-text!="";clicked=>{root.restore(root.input-text);}}
-            Button{text:"Назад";clicked=>{root.panel=0;}}
+        // ---- Метки ----
+        if root.section == 2 && root.panel == 0: VerticalLayout {
+            alignment: start; spacing: 8px;
+            ScrollView { height: 40px; content-width: marks-row.preferred-width;
+                marks-row := HorizontalLayout { spacing: 8px; alignment: start;
+                    Chip { text: "Закладки"; on: true; clicked => {} }
+                    Chip { text: "Коллекции";
+                        clicked => { root.show-study(5); } }
+                    Chip { text: "Цитаты"; clicked => { root.show-study(7); } }
+                    Chip { text: "Слова"; clicked => { root.show-study(8); } }
+                }
+            }
+            if root.marks.length == 0: EmptyState {
+                hint: "Во время чтения нажмите «Закладка», чтобы сохранить место и заметку."; }
+            ListView { vertical-stretch: 1;
+                for m[i] in root.marks: Rectangle { height: 76px;
+                    HorizontalLayout { spacing: 8px; padding: 6px;
+                        VerticalLayout { alignment: center;
+                            Icon { kind: 4; tint: Ui.warm-ink; } }
+                        Text { text: m; color: Ui.ink; wrap: word-wrap;
+                            horizontal-stretch: 1; vertical-alignment: center;
+                            overflow: elide; }
+                        Btn { icon: 6; width: 50px;
+                            accessible-label: "Удалить закладку";
+                            clicked => { root.delete-mark(i); } }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px;
+                        background: Ui.line; }
+                    TouchArea { width: parent.width - 64px;
+                        clicked => { root.pick-mark(i); } }
+                }
+            }
         }
-        if root.panel==13: ReaderPrefs{vertical-stretch:1;ink:root.ink;flow:root.flow;face:root.face;warmth:root.warmth;sleep-minutes:root.sleep-minutes;reader:root.section==4;
-            style(s,f,w)=>{root.reader-style(s,f,w);}sleep(m)=>{root.reader-sleep(m);} close=>{root.panel=0;}enter-focus=>{root.focus-reading=true;root.panel=0;}}
-        if root.section==4 && root.panel==14: VerticalLayout{vertical-stretch:1;Text{text:"Пора отдыхать. Место чтения сохранено.";color:root.ink;wrap:word-wrap;horizontal-alignment:center;vertical-alignment:center;}
-            Button{text:"Ещё почитать";clicked=>{root.panel=0;}}}
-        if root.panel==5: VerticalLayout{Text{text:"Коллекции";color:root.ink;}ListView{vertical-stretch:1;for name in root.groups:Button{text:name;clicked=>{root.study-action(1,name,"",0);}}}
-           if root.groups.length==0: Text{text:"Добавляйте книги через меню ··· в читалке.";color:root.soft;wrap:word-wrap;}Button{text:"Назад";clicked=>{root.panel=0;}}}
-        if root.panel==6: VerticalLayout{Text{text:root.group;color:root.ink;}ListView{vertical-stretch:1;for title[i] in root.group-books:Button{text:title;clicked=>{root.study-action(4,root.group,"",i);}}}
-            new-name:=LineEdit{placeholder-text:"Новое название";} Button{text:"Переименовать";enabled:new-name.text!="";clicked=>{root.study-action(2,root.group,new-name.text,0);}}
-            Button{text:"Удалить коллекцию…";clicked=>{root.panel=11;}}Button{text:"Назад";clicked=>{root.show-study(5);}}}
-        if root.panel==11: VerticalLayout{Text{text:"Удалить «"+root.group+"»? Книги останутся.";color:root.ink;wrap:word-wrap;}
-            Button{text:"Удалить коллекцию";clicked=>{root.study-action(3,root.group,"",0);}}Button{text:"Отмена";clicked=>{root.panel=6;}}}
-        if root.panel==7: VerticalLayout{Text{text:"Сохранённые цитаты";color:root.ink;}ListView{vertical-stretch:1;for q[i] in root.quotes:HorizontalLayout{
-              Button{text:q;horizontal-stretch:1;clicked=>{root.study-action(6,"","",i);}}Button{text:"×";clicked=>{root.study-action(7,"","",i);}}}}
-            Button{text:"Назад";clicked=>{root.panel=0;}}}
-        if root.panel==8: VerticalLayout{Text{text:"Карточки слов · "+root.card-total;color:root.ink;}
-            Button{text:root.flipped?root.card-back:root.card-front;vertical-stretch:1;enabled:root.card-total>0;clicked=>{root.flipped=!root.flipped;}}
-            if root.card-total>0: HorizontalLayout{Button{text:"Ещё учу";clicked=>{root.study-action(9,"","",0);}}Button{text:"Знаю";clicked=>{root.study-action(10,"","",0);}}}
-            if root.card-total>0: HorizontalLayout{Button{text:"Перемешать";clicked=>{root.study-action(13,"","",0);}}Button{text:"Удалить";clicked=>{root.study-action(11,"","",0);}}}
-            Button{text:"Назад";clicked=>{root.panel=0;}}}
-        if root.panel==9: ScrollView{vertical-stretch:1;VerticalLayout{spacing:5px;
-           col:=LineEdit{placeholder-text:"Название коллекции";}Button{text:"Добавить книгу в коллекцию";enabled:col.text!="";clicked=>{root.study-action(0,col.text,"",0);}}
-           Text{text:root.excerpt==""?"Выделите фрагмент на странице или введите его ниже.":"Выделено";color:root.ink;wrap:word-wrap;}
-           LineEdit{text <=> root.excerpt;placeholder-text:"Цитата или слово";}
-           remark:=LineEdit{placeholder-text:"Заметка или перевод";}
-           Button{text:"Сохранить цитату";enabled:root.excerpt!="";clicked=>{root.study-action(5,"",remark.text,0);}}
-           Button{text:"Поделиться";clicked=>{root.external(true,root.excerpt!=""?root.title-text+" · "+root.excerpt:root.title-text);}}
-           Button{text:"Создать карточку слова";enabled:root.excerpt!="" && remark.text!="";clicked=>{root.study-action(8,root.excerpt,remark.text,0);}}
-           Button{text:"Продолжить чтение";clicked=>{root.panel=0;}}}}
-        if root.panel==10: VerticalLayout{Text{text:root.stats;color:root.ink;wrap:word-wrap;vertical-stretch:1;}
-           HorizontalLayout{Button{text:"Цель −5";enabled:root.goal>5;clicked=>{root.study-action(12,"","",root.goal - 5);}}Button{text:"Цель +5";clicked=>{root.study-action(12,"","",root.goal + 5);}}}
-           Button{text:"Назад";clicked=>{root.panel=0;}}}
-        if root.section==1 && root.panel==12: VerticalLayout{
-            Text{text:"Открытые библиотеки";font-size:19px;color:root.ink;}
-            provider:=ComboBox{model:["Open Library","Internet Archive","arXiv","DOAJ","Викитека"];}
-            HorizontalLayout{net-q:=LineEdit{placeholder-text:"Название или автор";accepted(v)=>{root.online-search(provider.current-index,v);}}
-                Button{text:"Найти";enabled:!root.online-busy;clicked=>{root.online-search(provider.current-index,net-q.text);}}}
-            Text{text:root.online-info;color:root.soft;wrap:word-wrap;}
-            if root.online-url!="" || root.online-pdf!="": HorizontalLayout{
-                if root.online-url!="":Button{text:"Страница источника";clicked=>{root.external(false,root.online-url);}}
-                if root.online-pdf!="":Button{text:"Открыть PDF";clicked=>{root.external(false,root.online-pdf);}}}
-            if root.online-can-download:Button{text:"Скачать текст и читать";enabled:!root.online-busy;clicked=>{root.online-get(root.online-selected);}}
-            ListView{vertical-stretch:1;for h[i] in root.online-rows:Button{text:h;clicked=>{root.online-pick(i);}}}
-            Button{text:"Локальный каталог";clicked=>{root.panel=0;}}
+        // ---- Читалка ----
+        if root.section == 4 && root.panel == 0: VerticalLayout {
+            spacing: 6px;
+            if !root.focus-reading: HorizontalLayout { spacing: 8px;
+                Btn { text: root.chapter-label; horizontal-stretch: 1;
+                    clicked => { root.panel = 20; } }
+                Btn { text: "Аа"; width: 64px;
+                    accessible-label: "Вид страницы";
+                    clicked => { root.panel = 13; } }
+            }
+            Rectangle { vertical-stretch: 1;
+                Paper { width: parent.width; height: parent.height;
+                    content: root.page-text;
+                    ink: root.theme-idx == 0 ? #ece9e2 : #262624;
+                    point: root.font-size-px; vertical-stretch: 1;
+                    flow: root.flow; face: root.face; warmth: root.warmth-effective;
+                    leading: root.leading; ratio: root.flow-ratio;
+                    selection(a,b) => { root.select-excerpt(a, b); }
+                    scroll(f) => { root.flow-scroll(f); }
+                    geometry(r,u) => { root.flow-has-range = r; root.flow-unit = u; }
+                }
+                // Тап-зоны обычной версии: края листают, в фокусе тап возвращает панели.
+                if !root.flow && !root.translated && !root.tap-lock: TouchArea {
+                    x: 0; width: 40px; height: parent.height;
+                    clicked => { root.turn(root.tap-swap); } }
+                if !root.flow && !root.translated && !root.tap-lock: TouchArea {
+                    x: parent.width - 40px; width: 40px; height: parent.height;
+                    clicked => { root.turn(!root.tap-swap); } }
+                if root.focus-reading: TouchArea {
+                    width: parent.width; height: parent.height;
+                    clicked => { root.focus-reading = false; } }
+            }
+            if root.focus-reading: Btn { text: "Показать панели";
+                clicked => { root.focus-reading = false; } }
+            if !root.focus-reading: HorizontalLayout { spacing: 8px;
+                Btn { horizontal-stretch: 1; enabled: !root.translate-busy;
+                    text: root.translate-busy ? "Перевод…"
+                        : root.parallel ? "EN · оригинал"
+                        : root.translated ? "EN/RU · параллельно"
+                        : "RU · перевод";
+                    clicked => { root.toggle-translate(); } }
+                Btn { text: "Закладка"; icon: 4; horizontal-stretch: 1;
+                    clicked => { root.panel = 2; } }
+                Btn { text: "Найти"; icon: 12; horizontal-stretch: 1;
+                    clicked => { root.panel = 1; } }
+                if root.flow: Btn { horizontal-stretch: 1;
+                    text: root.autoscroll == 0 ? "Авто"
+                        : root.autoscroll-paused ? "Продолжить" : "Пауза";
+                    accessible-label: "Автопрокрутка";
+                    clicked => { if root.autoscroll == 0 {
+                            root.autoscroll-set(2);
+                        } else {
+                            root.autoscroll-paused = !root.autoscroll-paused;
+                        } } }
+            }
+            if !root.focus-reading && root.reader-eta != "": Text {
+                text: root.reader-eta; color: Ui.soft;
+                horizontal-alignment: center; font-size: 12px; overflow: elide; }
+            if !root.focus-reading: Rectangle { height: 18px;
+                ProgBar { pct: root.chapter-pct; y: 7px; width: parent.width; }
+                accessible-role: button;
+                accessible-label: "Перейти по главе";
+                TouchArea { clicked => {
+                    root.seek-chapter(clamp(self.mouse-x / parent.width, 0, 1)); } }
+            }
+            ProgBar { pct: root.reader-pct; }
+            if !root.focus-reading: Text { text: root.page-label;
+                color: Ui.soft; horizontal-alignment: center; font-size: 12px; }
+            HorizontalLayout { spacing: 8px;
+                Btn { icon: 1; width: 64px; accessible-label: "Предыдущая страница";
+                    enabled: !root.translated && (root.flow
+                        ? (root.chapter-index > 0 || root.flow-ratio > 0.00001)
+                        : root.can-prev);
+                    clicked => { root.turn(false); } }
+                Btn { text: root.marked ? "Закладка есть" : "Глава";
+                    icon: root.marked ? 8 : 16; horizontal-stretch: 1;
+                    clicked => { root.panel = 20; } }
+                Btn { icon: 15; width: 64px; accessible-label: "Следующая страница";
+                    enabled: !root.translated && (root.flow
+                        ? (root.chapter-index + 1 < root.chapter-names.length
+                            || (root.flow-has-range && root.flow-ratio < 0.99999))
+                        : root.can-next);
+                    clicked => { root.turn(true); } }
+            }
         }
-        if root.section==3 && root.panel==17: CloudPanel {
-            info:root.cloud-info;available:root.cloud-available;busy:root.cloud-busy;
-            signed:root.cloud-session;reviewed:root.cloud-reviewed;ink:root.ink;
-            login(e,p,r)=>{root.cloud-login(e,p,r);} act(n)=>{root.cloud-action(n);}
-            back=>{root.panel=0;}
+        if root.section == 4 && root.panel == 20: VerticalLayout { spacing: 6px;
+            Text { text: "Главы"; color: Ui.ink; font-size: 18px; font-weight: 650; }
+            ListView { vertical-stretch: 1;
+                for name[i] in root.chapter-names: Rectangle { height: 54px;
+                    HorizontalLayout { padding-left: 10px; spacing: 10px;
+                        if i == root.chapter-index: VerticalLayout {
+                            alignment: center; Icon { kind: 8; tint: Ui.warm-ink; } }
+                        Text { text: name; color: i == root.chapter-index
+                                ? Ui.warm-ink : Ui.ink;
+                            vertical-alignment: center; overflow: elide;
+                            horizontal-stretch: 1; }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px;
+                        background: Ui.line; }
+                    TouchArea { clicked => { root.chapter(i); root.panel = 0; } }
+                }
+            }
+            Btn { text: "К странице"; clicked => { root.panel = 0; } }
         }
-        if root.section!=4: HorizontalLayout{
-            spacing:2px;for n[i] in ["Полка","Каталог","Метки","Вид"]:Button{text:n;enabled:root.section!=i||root.panel!=0;clicked=>{root.nav(i);}}
+        if root.panel == 19: VerticalLayout { spacing: 6px;
+            Text { text: "Совпадений по всем книгам: " + root.matches.length;
+                color: Ui.soft; }
+            if root.matches.length == 0: EmptyState {
+                hint: "Фраза не нашлась ни в одной книге каталога и скачанных книгах."; }
+            ListView { vertical-stretch: 1;
+                for m[i] in root.matches: Btn { text: m;
+                    clicked => { root.pick-hit(i); } } }
+            Btn { text: "Назад"; clicked => { root.panel = 0; } }
+        }
+        if root.section == 4 && root.panel == 1: VerticalLayout {
+            spacing: 6px;
+            Text { text: "Поиск по тексту книги"; color: Ui.ink; }
+            HorizontalLayout { spacing: 8px;
+                hit-query := SearchField { placeholder: "Слово или фраза";
+                    horizontal-stretch: 1;
+                    accepted(v) => { root.find(v); } }
+                Btn { text: "Найти"; icon: 12;
+                    clicked => { root.find(hit-query.text); } }
+            }
+            if root.matches.length == 0: Text { text: "Нет результатов";
+                color: Ui.soft; }
+            ListView { vertical-stretch: 1;
+                for m[i] in root.matches: Btn { text: m;
+                    clicked => { root.pick-hit(i); } } }
+            Btn { text: "К странице"; clicked => { root.panel = 0; } }
+        }
+        if root.section == 4 && root.panel == 2: VerticalLayout { spacing: 8px;
+            Text { text: "Закладка с заметкой"; color: Ui.ink; font-size: 18px;
+                font-weight: 650; }
+            Text { text: root.page-label; color: Ui.soft; font-size: 13px; }
+            TextEdit { text <=> root.note; vertical-stretch: 1; }
+            Btn { primary: true; text: "Сохранить закладку"; icon: 4;
+                enabled: !root.marked || root.note != "";
+                clicked => { root.toggle-mark(root.note); } }
+            if root.marked: Btn { text: "Удалить закладку";
+                clicked => { root.toggle-mark(""); } }
+            Btn { text: "Отмена"; clicked => { root.panel = 0; } }
+        }
+        // ---- Настройки ----
+        if root.section == 3 && root.panel == 0: ScrollView {
+            vertical-stretch: 1; content-width: self.visible-width;
+            VerticalLayout { spacing: 4px; alignment: start;
+                width: root.width - 58px;
+                Text { text: "ЧТЕНИЕ"; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                SetRow { label: "Тема приложения"; chev: false;
+                    value: ["Тёмная", "Светлая", "Сепия"][root.theme-idx];
+                    clicked => {} }
+                HorizontalLayout { spacing: 8px; alignment: start;
+                    for name[i] in ["Тёмная", "Светлая", "Сепия"]:
+                    Chip { text: name; on: root.theme-idx == i;
+                        clicked => { root.theme-set(i); } }
+                }
+                HorizontalLayout { spacing: 12px;
+                    SetRow { label: "Тема по времени суток"; chev: false;
+                        value: root.theme-auto ? "светлая днём" : "";
+                        horizontal-stretch: 1;
+                        clicked => { root.theme-auto-toggle(); } }
+                    VerticalLayout { alignment: center;
+                        Toggle { on: root.theme-auto;
+                            clicked => { root.theme-auto-toggle(); } } }
+                }
+                SetRow { label: "Акцентный цвет"; chev: false;
+                    value: ["Золото", "Шалфей", "Синий",
+                        "Терракота"][root.accent-idx];
+                    clicked => {} }
+                ScrollView { height: 40px;
+                    content-width: accent-row.preferred-width;
+                    accent-row := HorizontalLayout { spacing: 8px;
+                        alignment: start;
+                        for name[i] in ["Золото", "Шалфей", "Синий",
+                            "Терракота"]:
+                        Chip { text: name; on: root.accent-idx == i;
+                            clicked => { root.accent-set(i); } }
+                    }
+                }
+                HorizontalLayout { spacing: 12px;
+                    SetRow { label: "Волна halftone-сцены"; chev: false;
+                        horizontal-stretch: 1;
+                        clicked => { root.motion-toggle(); } }
+                    VerticalLayout { alignment: center;
+                        Toggle { on: root.motion;
+                            clicked => { root.motion-toggle(); } } }
+                }
+                SetRow { label: "Показать приветствие";
+                    clicked => { root.onboard-show(); } }
+                HorizontalLayout { spacing: 8px;
+                    SetRow { label: "Размер шрифта"; value: root.font-size-px + " px";
+                        chev: false; horizontal-stretch: 1; clicked => {} }
+                    VerticalLayout { alignment: center;
+                        Chip { text: "А−"; enabled: root.font-size-px > 12;
+                            clicked => { root.prefs(root.font-size-px - 1,
+                                root.theme-idx, root.serif, root.edge); } } }
+                    VerticalLayout { alignment: center;
+                        Chip { text: "А+"; enabled: root.font-size-px < 36;
+                            clicked => { root.prefs(root.font-size-px + 1,
+                                root.theme-idx, root.serif, root.edge); } } }
+                }
+                SetRow { label: "Шрифт";
+                    value: root.serif ? "С засечками" : "Без засечек";
+                    clicked => { root.prefs(root.font-size-px, root.theme-idx,
+                        !root.serif, root.edge); } }
+                HorizontalLayout { spacing: 8px;
+                    SetRow { label: "Поля страницы"; value: root.edge + "";
+                        chev: false; horizontal-stretch: 1; clicked => {} }
+                    VerticalLayout { alignment: center;
+                        Chip { text: "−"; enabled: root.edge > 4;
+                            clicked => { root.prefs(root.font-size-px,
+                                root.theme-idx, root.serif, root.edge - 2); } } }
+                    VerticalLayout { alignment: center;
+                        Chip { text: "+"; enabled: root.edge < 32;
+                            clicked => { root.prefs(root.font-size-px,
+                                root.theme-idx, root.serif, root.edge + 2); } } }
+                }
+                HorizontalLayout { spacing: 12px;
+                    SetRow { label: "Листание громкостью"; chev: false;
+                        horizontal-stretch: 1;
+                        clicked => { root.volume-toggle(!root.volume-pages); } }
+                    VerticalLayout { alignment: center;
+                        Toggle { on: root.volume-pages;
+                            clicked => { root.volume-toggle(!root.volume-pages); } } }
+                }
+                SetRow { label: "Вид страницы и прокрутка";
+                    clicked => { root.panel = 13; } }
+                SetRow { label: "Статистика и достижения";
+                    clicked => { root.show-study(10); } }
+                Rectangle { height: 14px; }
+                Text { text: "НАПОМИНАНИЯ"; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                HorizontalLayout { spacing: 12px;
+                    SetRow { label: "Цель чтения в 20:00"; chev: false;
+                        horizontal-stretch: 1;
+                        clicked => { root.reminders-toggle(0); } }
+                    VerticalLayout { alignment: center;
+                        Toggle { on: root.remind-goal;
+                            clicked => { root.reminders-toggle(0); } } }
+                }
+                HorizontalLayout { spacing: 12px;
+                    SetRow { label: "Цитата дня в 9:00"; chev: false;
+                        horizontal-stretch: 1;
+                        clicked => { root.reminders-toggle(1); } }
+                    VerticalLayout { alignment: center;
+                        Toggle { on: root.remind-quote;
+                            clicked => { root.reminders-toggle(1); } } }
+                }
+                Rectangle { height: 14px; }
+                Text { text: "ДАННЫЕ И ОБЛАКО"; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                SetRow { label: "Аккаунт и облако";
+                    clicked => { root.panel = 17; } }
+                Text { text: root.sync-label; color: Ui.soft; font-size: 12px;
+                    wrap: word-wrap; }
+                HorizontalLayout { spacing: 12px;
+                    SetRow { label: "Всё офлайн"; chev: false;
+                        horizontal-stretch: 1;
+                        clicked => { root.offline-toggle(); } }
+                    VerticalLayout { alignment: center;
+                        Toggle { on: root.offline-mode;
+                            clicked => { root.offline-toggle(); } } }
+                }
+                Text { text: root.offline-info; color: Ui.soft; font-size: 12px;
+                    wrap: word-wrap; }
+                SetRow { label: "Очистить кэш переводов";
+                    clicked => { root.clear-cache(); } }
+                SetRow { label: root.update-busy ? "Обновление…"
+                        : "Обновление приложения";
+                    value: "Folio 0.7.1"; clicked => { root.check-update(); } }
+                HorizontalLayout { spacing: 12px;
+                    if root.update-busy: BookLoader { motion: root.motion; }
+                    Text { text: root.update-label; color: Ui.soft;
+                        font-size: 12px; wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center; }
+                }
+                SetRow { label: "Резервная копия";
+                    clicked => { root.input-text = ""; root.panel = 4; } }
+            }
+        }
+        if root.section == 3 && root.panel == 4: VerticalLayout { spacing: 8px;
+            Text { color: Ui.ink; wrap: word-wrap;
+                text: "Скопируйте JSON для резервной копии. Восстановление заменит текущую библиотеку."; }
+            TextEdit { text <=> root.input-text; vertical-stretch: 1; }
+            Btn { text: "Копия Folio"; clicked => { root.backup(false); } }
+            Btn { text: "Совместимая копия v2 (старый формат)";
+                clicked => { root.backup(true); } }
+            Btn { primary: true; text: "Заменить библиотеку из JSON";
+                enabled: root.input-text != "";
+                clicked => { root.restore(root.input-text); } }
+            Text { text: root.autobackup-label; color: Ui.soft;
+                font-size: 12px; wrap: word-wrap; }
+            Btn { text: "Восстановить недельную автокопию";
+                clicked => { root.autobackup-restore(); } }
+            Btn { text: "Назад"; clicked => { root.panel = 0; } }
+        }
+        // ---- Карточка книги ----
+        if root.panel == 18: ScrollView { vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout { spacing: 10px; alignment: start;
+                width: root.width - 58px;
+                HorizontalLayout { alignment: center;
+                    Rectangle { width: 150px; height: 225px; border-radius: 14px;
+                        clip: true;
+                        Image { source: root.card-cover; image-fit: cover;
+                            width: parent.width; height: parent.height; } }
+                }
+                Text { text: root.card-title; color: Ui.ink; font-size: 22px;
+                    font-weight: 720; wrap: word-wrap;
+                    horizontal-alignment: center; }
+                Text { text: root.card-meta; color: Ui.soft; wrap: word-wrap;
+                    horizontal-alignment: center; }
+                ScrollView { height: 40px;
+                    content-width: card-row.preferred-width;
+                    card-row := HorizontalLayout { spacing: 8px;
+                        alignment: start;
+                        for c in root.card-chips: Chip { text: c;
+                            clicked => {} } } }
+                Text { text: root.card-progress; color: Ui.ink;
+                    horizontal-alignment: center; }
+                Text { text: root.card-offline; color: Ui.soft; font-size: 12px;
+                    horizontal-alignment: center; wrap: word-wrap; }
+                Btn { primary: true; text: "Читать"; icon: 7;
+                    clicked => { root.card-read(); } }
+                HorizontalLayout { spacing: 8px;
+                    Btn { icon: root.card-starred ? 3 : 2; horizontal-stretch: 1;
+                        text: root.card-starred ? "В избранном" : "В избранное";
+                        clicked => { root.card-star(); } }
+                    Btn { horizontal-stretch: 1;
+                        text: root.card-following ? "Вы подписаны" : "Подписаться";
+                        clicked => { root.card-follow(); } }
+                }
+                if root.card-deletable: Btn { text: "Удалить скачанную книгу";
+                    clicked => { root.card-delete(); } }
+                Text { text: root.card-desc; color: Ui.ink; wrap: word-wrap; }
+                Btn { text: "Все книги автора в каталоге";
+                    clicked => { root.card-author(); } }
+                if root.card-similar.length > 0: Text { text: "ПОХОЖЕЕ";
+                    color: Ui.soft; font-size: 11px; font-weight: 650;
+                    letter-spacing: 2px; }
+                for title[i] in root.card-similar: Btn { text: title;
+                    clicked => { root.pick-similar(i); } }
+                Btn { text: "Назад"; clicked => { root.panel = 0; } }
+            }
+        }
+        if root.panel == 13: ReaderPrefs { vertical-stretch: 1;
+            flow: root.flow; face: root.face; warmth: root.warmth;
+            leading: root.leading; sleep-minutes: root.sleep-minutes;
+            autoscroll: root.autoscroll; wpm: root.wpm;
+            tap-swap: root.tap-swap; tap-lock: root.tap-lock;
+            warm-auto: root.warm-auto;
+            reader: root.section == 4;
+            style(s,f,w) => { root.reader-style(s, f, w); }
+            leading-set(v) => { root.reader-leading(v); }
+            autoscroll-set(v) => { root.autoscroll-set(v); }
+            wpm-set(v) => { root.wpm-set(v); }
+            tap-swap-toggle => { root.tap-swap-toggle(); }
+            tap-lock-toggle => { root.tap-lock-toggle(); }
+            warm-auto-toggle => { root.warm-auto-toggle(); }
+            sleep(m) => { root.reader-sleep(m); }
+            close => { root.panel = 0; }
+            enter-focus => { root.focus-reading = true; root.panel = 0; } }
+        if root.section == 4 && root.panel == 14: VerticalLayout {
+            vertical-stretch: 1; spacing: 12px;
+            Text { text: "Пора отдыхать. Место чтения сохранено.";
+                color: Ui.ink; wrap: word-wrap; horizontal-alignment: center;
+                vertical-alignment: center; vertical-stretch: 1; }
+            Btn { primary: true; text: "Ещё почитать";
+                clicked => { root.panel = 0; } }
+        }
+        // ---- Коллекции / цитаты / слова / статистика ----
+        if root.panel == 5: VerticalLayout { spacing: 8px;
+            if root.groups.length == 0: EmptyState {
+                hint: "Добавляйте книги в коллекции через меню в читалке."; }
+            ListView { vertical-stretch: 1;
+                for g in root.groups: Rectangle { height: 84px;
+                    HorizontalLayout { spacing: 12px; padding: 6px;
+                        Rectangle { width: 44px; height: 66px; border-radius: 6px;
+                            clip: true;
+                            Image { source: g.cover; image-fit: cover;
+                                width: parent.width; height: parent.height; } }
+                        VerticalLayout { alignment: center; spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text { text: g.name; color: Ui.ink; font-weight: 650;
+                                overflow: elide; }
+                            Text { text: g.count + " кн."; color: Ui.soft;
+                                font-size: 13px; }
+                        }
+                        VerticalLayout { alignment: center;
+                            Icon { kind: 15; tint: Ui.faint; } }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px;
+                        background: Ui.line; }
+                    TouchArea { clicked => { root.study-action(1, g.name, "", 0); } }
+                }
+            }
+            Btn { text: "Назад"; clicked => { root.panel = 0; } }
+        }
+        if root.panel == 6: VerticalLayout { spacing: 8px;
+            Text { text: root.group; color: Ui.ink; font-size: 18px;
+                font-weight: 650; }
+            ListView { vertical-stretch: 1;
+                for title[i] in root.group-books: Btn { text: title;
+                    clicked => { root.study-action(4, root.group, "", i); } } }
+            new-name := SearchField { placeholder: "Новое название";
+                icon: 0; }
+            Btn { text: "Переименовать"; enabled: new-name.text != "";
+                clicked => { root.study-action(2, root.group, new-name.text, 0); } }
+            Btn { text: "Удалить коллекцию…"; clicked => { root.panel = 11; } }
+            Btn { text: "Назад"; clicked => { root.show-study(5); } }
+        }
+        if root.panel == 11: VerticalLayout { spacing: 10px;
+            Text { text: "Удалить «" + root.group + "»? Книги останутся.";
+                color: Ui.ink; wrap: word-wrap; }
+            Btn { text: "Удалить коллекцию";
+                clicked => { root.study-action(3, root.group, "", 0); } }
+            Btn { text: "Отмена"; clicked => { root.panel = 6; } }
+        }
+        if root.panel == 7: VerticalLayout { spacing: 8px;
+            SearchField { placeholder: "Поиск по цитатам и книгам";
+                text <=> root.quote-query;
+                edited(v) => { root.quote-filter(v); } }
+            if root.quotes.length == 0: EmptyState {
+                hint: root.quote-query == ""
+                    ? "Выделите фрагмент в читалке и сохраните его цитатой."
+                    : "По этому запросу цитат нет. Попробуйте другое слово."; }
+            ListView { vertical-stretch: 1;
+                for q[i] in root.quotes: Rectangle { height: 84px;
+                    HorizontalLayout { spacing: 12px; padding: 6px;
+                        Rectangle { width: 44px; height: 66px; border-radius: 6px;
+                            clip: true;
+                            Image { source: q.cover; image-fit: cover;
+                                width: parent.width; height: parent.height; } }
+                        Text { text: q.text; color: Ui.ink; wrap: word-wrap;
+                            overflow: elide; horizontal-stretch: 1;
+                            vertical-alignment: center; }
+                        Btn { icon: 6; width: 50px;
+                            accessible-label: "Удалить цитату";
+                            clicked => { root.study-action(7, "", "", i); } }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px;
+                        background: Ui.line; }
+                    TouchArea { width: parent.width - 64px;
+                        clicked => { root.study-action(6, "", "", i); } }
+                }
+            }
+            Btn { text: "Экспорт цитат Markdown (поделиться)";
+                clicked => { root.quotes-export(); } }
+            Btn { text: "Назад"; clicked => { root.panel = 0; } }
+        }
+        if root.panel == 8: VerticalLayout { spacing: 8px;
+            Text { text: "Карточек к повторению: " + root.card-total;
+                color: Ui.soft; font-size: 13px; }
+            if root.card-total > 0: ProgBar {
+                pct: (root.card-index + 1) * 100 / max(1, root.card-total); }
+            Btn { text: root.flipped ? root.card-back : root.card-front;
+                tall: true; enabled: root.card-total > 0;
+                clicked => { root.flipped = !root.flipped; } }
+            if root.card-total > 0: HorizontalLayout { spacing: 8px;
+                Btn { text: "Ещё учу"; horizontal-stretch: 1;
+                    clicked => { root.study-action(9, "", "", 0); } }
+                Btn { primary: true; text: "Знаю"; horizontal-stretch: 1;
+                    clicked => { root.study-action(10, "", "", 0); } }
+            }
+            if root.card-total > 0: HorizontalLayout { spacing: 8px;
+                Btn { text: "Перемешать"; horizontal-stretch: 1;
+                    clicked => { root.study-action(13, "", "", 0); } }
+                Btn { text: "Удалить"; horizontal-stretch: 1;
+                    clicked => { root.study-action(11, "", "", 0); } }
+            }
+            Btn { text: "Назад"; clicked => { root.panel = 0; } }
+        }
+        if root.panel == 9: ScrollView { vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout { spacing: 8px; alignment: start;
+                width: root.width - 58px;
+                col := SearchField { placeholder: "Название коллекции";
+                    icon: 0; }
+                Btn { text: "Добавить книгу в коллекцию"; enabled: col.text != "";
+                    clicked => { root.study-action(0, col.text, "", 0); } }
+                Text { color: Ui.ink; wrap: word-wrap;
+                    text: root.excerpt == ""
+                        ? "Выделите фрагмент на странице или введите его ниже."
+                        : "Выделено"; }
+                SearchField { text <=> root.excerpt; icon: 0;
+                    placeholder: "Цитата или слово"; }
+                remark := SearchField { placeholder: "Заметка или перевод";
+                    icon: 0; }
+                Btn { primary: true; text: "Сохранить цитату";
+                    enabled: root.excerpt != "";
+                    clicked => { root.study-action(5, "", remark.text, 0); } }
+                Text { text: "ЗАМЕТКА К ГЛАВЕ"; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                SearchField { text <=> root.chapter-note; icon: 0;
+                    placeholder: "Мысль об этой главе"; }
+                Btn { text: "Сохранить заметку к главе";
+                    clicked => { root.chapter-note-save(root.chapter-note); } }
+                Btn { text: "Поделиться этим местом";
+                    clicked => { root.external(true,
+                        root.title-text + " · " + root.chapter-label + " · "
+                        + root.page-label
+                        + (root.excerpt != "" ? "\n«" + root.excerpt + "»" : "")); } }
+                Btn { text: "Перевести выделенное";
+                    enabled: root.excerpt != "" && !root.translate-busy;
+                    clicked => { root.translate-word(); } }
+                if root.dict-text != "": Text { text: root.dict-text;
+                    color: Ui.ink; wrap: word-wrap; }
+                Btn { text: "Создать карточку слова";
+                    enabled: root.excerpt != "" && remark.text != "";
+                    clicked => { root.study-action(8, root.excerpt, remark.text, 0); } }
+                Btn { text: "Продолжить чтение";
+                    clicked => { root.panel = 0; } }
+            }
+        }
+        if root.panel == 10: ScrollView { vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout { spacing: 10px; alignment: start;
+                width: root.width - 58px;
+                HorizontalLayout { spacing: 12px;
+                    VerticalLayout { spacing: 2px;
+                        Text { text: root.stats-today; color: Ui.ink;
+                            font-size: 44px; font-weight: 720; }
+                        Text { text: "минут сегодня из " + root.goal;
+                            color: Ui.soft; font-size: 13px; }
+                    }
+                    Text { text: root.stats-line; color: Ui.soft;
+                        wrap: word-wrap; horizontal-stretch: 1;
+                        vertical-alignment: center; }
+                }
+                ProgBar { pct: root.goal > 0
+                    ? root.stats-today * 100 / root.goal : 0; }
+                Text { text: "НЕДЕЛЯ"; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                HorizontalLayout { spacing: 8px; height: 110px;
+                    for bar[i] in root.week-bars: VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Rectangle { vertical-stretch: 1;
+                            Rectangle { width: 18px; border-radius: 4px;
+                                x: (parent.width - 18px) / 2;
+                                height: max(4px, parent.height * bar / 100);
+                                y: parent.height - self.height;
+                                background: Ui.warm;
+                                animate height { duration: 300ms;
+                                    easing: ease-out; } }
+                        }
+                        Text { text: root.week-labels[i]; color: Ui.soft;
+                            font-size: 11px; horizontal-alignment: center; }
+                    }
+                }
+                Text { text: root.stats; color: Ui.ink; wrap: word-wrap; }
+                Text { text: root.month-label; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                HorizontalLayout { spacing: 2px; height: 64px;
+                    for bar in root.month-bars: Rectangle {
+                        horizontal-stretch: 1;
+                        Rectangle { width: parent.width; border-radius: 2px;
+                            height: max(3px, parent.height * bar / 100);
+                            y: parent.height - self.height;
+                            background: bar > 0 ? Ui.warm : Ui.line;
+                            animate height { duration: 300ms;
+                                easing: ease-out; } }
+                    }
+                }
+                if root.stats-books.length > 0: Text { text: "ВРЕМЯ ПО КНИГАМ";
+                    color: Ui.soft; font-size: 11px; font-weight: 650;
+                    letter-spacing: 2px; }
+                for line in root.stats-books: Text { text: line;
+                    color: Ui.ink; wrap: word-wrap; }
+                Text { text: "ДОСТИЖЕНИЯ"; color: Ui.soft; font-size: 11px;
+                    font-weight: 650; letter-spacing: 2px; }
+                for a in root.achievements: HorizontalLayout { spacing: 10px;
+                    VerticalLayout { alignment: center;
+                        Icon { kind: a.done ? 8 : 2;
+                            tint: a.done ? Ui.warm-ink : Ui.faint; } }
+                    Text { text: a.label; vertical-alignment: center;
+                        color: a.done ? Ui.ink : Ui.soft; }
+                }
+                HorizontalLayout { spacing: 8px;
+                    Btn { text: "Цель −5"; enabled: root.goal > 5;
+                        horizontal-stretch: 1;
+                        clicked => { root.study-action(12, "", "", root.goal - 5); } }
+                    Btn { text: "Цель +5"; horizontal-stretch: 1;
+                        clicked => { root.study-action(12, "", "", root.goal + 5); } }
+                }
+                Btn { text: "Поделиться отчётом за год";
+                    clicked => { root.share-report(); } }
+                Btn { text: "Назад"; clicked => { root.panel = 0; } }
+            }
+        }
+        // ---- Онлайн-библиотеки ----
+        if root.section == 1 && root.panel == 12: VerticalLayout { spacing: 8px;
+            Text { text: "Открытые библиотеки"; font-size: 19px; color: Ui.ink;
+                font-weight: 650; }
+            ScrollView { height: 40px; content-width: prov-row.preferred-width;
+                prov-row := HorizontalLayout { spacing: 8px; alignment: start;
+                    for name[i] in ["Open Library", "Internet Archive", "arXiv",
+                        "DOAJ", "Викитека"]: Chip { text: name;
+                        on: root.provider == i;
+                        clicked => { root.provider = i; } }
+                }
+            }
+            HorizontalLayout { spacing: 8px;
+                net-q := SearchField { placeholder: "Название или автор";
+                    horizontal-stretch: 1;
+                    accepted(v) => { root.online-search(root.provider, v); } }
+                Btn { text: "Найти"; icon: 12; width: 112px;
+                    enabled: !root.online-busy;
+                    clicked => { root.online-search(root.provider, net-q.text); } }
+            }
+            Btn { text: "Новое у любимых авторов"; enabled: !root.online-busy;
+                clicked => { root.online-search(5, ""); } }
+            Text { text: root.online-info; color: Ui.soft; wrap: word-wrap; }
+            if root.online-busy: VerticalLayout { spacing: 8px;
+                if root.online-progress >= 0: ProgBar { pct: root.online-progress; }
+                if root.online-progress-label != "": Text {
+                    text: root.online-progress-label; color: Ui.soft;
+                    font-size: 13px; }
+                HorizontalLayout { spacing: 8px;
+                    if root.online-downloading: Btn { horizontal-stretch: 1;
+                        text: root.online-paused ? "Продолжить" : "Пауза";
+                        clicked => { root.online-pause(); } }
+                    Btn { horizontal-stretch: 1;
+                        text: root.online-downloading
+                            ? "Отменить скачивание" : "Отменить запрос";
+                        clicked => { root.online-cancel(); } }
+                }
+            }
+            if root.online-busy: VerticalLayout { spacing: 10px;
+                HorizontalLayout { spacing: 14px;
+                    BookLoader { motion: root.motion; }
+                    Text { text: root.online-downloading
+                            ? "Скачиваем книгу…" : "Листаем каталоги библиотек…";
+                        color: Ui.soft; font-size: 14px;
+                        vertical-alignment: center; }
+                }
+                for i in 3: HorizontalLayout { spacing: 16px;
+                    Rectangle { width: 48px; height: 72px;
+                        border-radius: 6px;
+                        background: Ui.light ? #0000000d : #ffffff14;
+                        opacity: 0.7 + 0.25 * sin(root.pulse * 40deg
+                            + i * 40deg); }
+                    VerticalLayout { alignment: center; spacing: 10px;
+                        horizontal-stretch: 1;
+                        Rectangle { height: 12px; border-radius: 6px;
+                            background: Ui.light ? #0000000d : #ffffff14;
+                            opacity: 0.7 + 0.25 * sin(root.pulse * 40deg
+                                + i * 40deg); }
+                        Rectangle { height: 12px; width: 110px;
+                            border-radius: 6px;
+                            background: Ui.light ? #0000000d : #ffffff14;
+                            opacity: 0.7 + 0.25 * sin(root.pulse * 40deg
+                                + i * 40deg + 18deg); }
+                    }
+                }
+            }
+            if root.online-url != "" || root.online-pdf != "": HorizontalLayout {
+                spacing: 8px;
+                if root.online-url != "": Btn { text: "Страница источника";
+                    horizontal-stretch: 1;
+                    clicked => { root.external(false, root.online-url); } }
+                if root.online-pdf != "": Btn { text: "Открыть PDF";
+                    horizontal-stretch: 1;
+                    clicked => { root.external(false, root.online-pdf); } }
+            }
+            if root.online-can-download: Btn { primary: true;
+                text: "Скачать текст и читать"; enabled: !root.online-busy;
+                clicked => { root.online-get(root.online-selected); } }
+            if root.online-rows.length == 0 && !root.online-busy: EmptyState {
+                hint: "Выберите источник и введите название или автора. Скачанные книги читаются офлайн."; }
+            ListView { vertical-stretch: 1;
+                for h[i] in root.online-rows: Btn { text: h;
+                    clicked => { root.online-pick(i); } } }
+            Btn { text: "Локальный каталог"; clicked => { root.panel = 0; } }
+        }
+        if root.section == 3 && root.panel == 17: CloudPanel {
+            info: root.cloud-info; available: root.cloud-available;
+            busy: root.cloud-busy;
+            signed: root.cloud-session; reviewed: root.cloud-reviewed;
+            login(e,p,r) => { root.cloud-login(e, p, r); }
+            act(n) => { root.cloud-action(n); }
+            back => { root.panel = 0; }
+        }
+        if root.section != 4: Rectangle { height: 68px; border-radius: 20px;
+            background: Ui.light ? #ffffffee : #1d1d1ff2;
+            border-width: 1px; border-color: Ui.line;
+            HorizontalLayout { padding: 7px; spacing: 4px;
+                for n[i] in ["Полка", "Каталог", "Метки", "Ещё"]: NavBtn {
+                    text: n; icon: [9, 10, 4, 11][i];
+                    on: root.section == i && root.panel == 0;
+                    clicked => { root.nav(i); } }
+            }
         }
     }
+    // Онбординг первого запуска: сцена макета, три коротких обещания, один тап.
+    if root.onboard: Rectangle { background: root.paper;
+        width: parent.width; height: parent.height;
+        if root.theme-idx == 0: Image { source: @image-url("halftone.png");
+            image-fit: cover; width: parent.width; height: 300px; opacity: 0.95; }
+        if root.theme-idx == 0: Rectangle { y: 0; height: 170px;
+            background: @linear-gradient(180deg, #10101199 0%, #10101100 100%); }
+        // Сцена растворяется в фон до строк: текст не тонет в точках.
+        if root.theme-idx == 0: Rectangle { y: 110px; height: 170px;
+            background: @linear-gradient(180deg, #10101100 0%, #101011 72%); }
+        Rectangle { y: 235px; height: parent.height - 235px;
+            background: root.paper; }
+        VerticalLayout { padding-left: 24px; padding-right: 24px;
+            padding-top: 56px; padding-bottom: 24px; spacing: 14px;
+            alignment: start;
+            Text { text: "FOLIO"; color: Ui.warm-ink; font-size: 12px;
+                font-weight: 700; letter-spacing: 3px; }
+            Text { text: "Классика, которая\nвсегда с вами"; color: Ui.ink;
+                font-size: 34px; font-weight: 720; wrap: word-wrap; }
+            Rectangle { vertical-stretch: 1; }
+            for row in [
+                {icon: 16, head: "15 книг уже внутри",
+                 body: "Читаются офлайн, без сети и ожидания."},
+                {icon: 12, head: "Библиотеки в каталоге",
+                 body: "Open Library, Internet Archive, Викитека и другие — скачали и читаете без связи."},
+                {icon: 4, head: "Место не потеряется",
+                 body: "Закладки, цитаты и прогресс; облако — по желанию, в настройках."},
+            ]: HorizontalLayout { spacing: 14px;
+                VerticalLayout { alignment: start; padding-top: 2px;
+                    Icon { kind: row.icon; tint: Ui.warm-ink; } }
+                VerticalLayout { spacing: 2px; horizontal-stretch: 1;
+                    Text { text: row.head; color: Ui.ink; font-size: 16px;
+                        font-weight: 650; }
+                    Text { text: row.body; color: Ui.soft; font-size: 13px;
+                        wrap: word-wrap; }
+                }
+            }
+            Btn { primary: true; text: "Начать с книги дня"; icon: 7;
+                clicked => { root.onboard-done(0); } }
+            Btn { text: "Открыть каталог";
+                clicked => { root.onboard-done(1); } }
+        }
     }
 }

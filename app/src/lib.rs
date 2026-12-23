@@ -1,6 +1,7 @@
 mod books;
 mod catalog_ui;
 mod cloud_ui;
+mod features;
 mod covers;
 mod platform_links;
 mod reader_prefs;
@@ -127,7 +128,8 @@ const GENRES: &[&str] = &[
     "Повесть",
     "Роман",
     "Сказка",
-    "Импорт",
+    "Скачанные",
+    "Ещё не читал",
 ];
 #[derive(Clone)]
 struct Entry {
@@ -156,21 +158,23 @@ fn entries(lib: &Library) -> Vec<Entry> {
             chapters: b.chapters,
         })
         .collect();
+    // Автор скачанной книги — из метаданных библиотеки, минуты считаем
+    // лениво на карточке: entries() зовётся на каждый refresh.
+    let metas = &lib.legacy_v2.as_ref().unwrap_or(&serde_json::Value::Null)["extBooks"];
     es.extend(lib.imports.iter().map(|(id, b)| {
+        let author = metas.as_array().into_iter().flatten()
+            .find(|m| m["id"].as_str() == Some(id.as_str()))
+            .and_then(|m| m["meta"]["author"].as_str())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(if id.starts_with("ext:") { "Онлайн-библиотека" } else { "Моя книга" });
         Entry {
             id: id.clone(),
             title: b.title.clone(),
-            author: "Моя книга".into(),
-            genre: "Импорт".into(),
+            author: author.into(),
+            genre: if id.starts_with("ext:") { "Скачанные".into() } else { String::new() },
             lang: String::new(),
             alias: String::new(),
-            minutes: b
-                .chapters
-                .iter()
-                .flat_map(|ch| &ch.paragraphs)
-                .map(|p| p.split_whitespace().count())
-                .sum::<usize>()
-                .div_ceil(190) as u32,
+            minutes: 0,
             year: 0,
             chapters: b.chapters.len(),
         }
@@ -191,8 +195,14 @@ struct App {
     genre: i32,
     sort: i32,
     result_pos: Vec<Position>,
+    result_books: Vec<String>,
+    similar_ids: Vec<String>,
+    quote_query: String,
+    quote_indices: Vec<usize>,
     row_ids: Vec<String>,
     last_tab: i32,
+    continue_id: Option<String>,
+    card_id: Option<String>,
 }
 impl App {
     fn persist(&mut self, ui: &AppWindow) {
@@ -208,9 +218,13 @@ impl App {
         };
         if let Err(e) = store.write(&self.lib) {
             ui.set_status(format!("Не удалось сохранить: {e}").into());
+        } else {
+            cloud_ui::mark_dirty();
         }
     }
     fn sync_reader(&mut self, ui: &AppWindow) {
+        ui.set_translated(false);
+        ui.set_parallel(false);
         let Some(r) = &self.reader else { return };
         ui.set_excerpt("".into());
         let m = self
@@ -222,6 +236,10 @@ impl App {
         ui.set_marked(m.is_some());
         ui.set_chapter_names(strings(r.titles.clone()));
         ui.set_chapter_index(r.position.chapter as i32);
+        ui.set_chapter_label(format!("Глава {} из {} · {}",
+            r.position.chapter + 1, r.titles.len(),
+            r.titles.get(r.position.chapter).cloned().unwrap_or_default()).into());
+        ui.set_reader_pct((r.fraction() * 100.).round() as i32);
         ui.set_page_label(
             format!(
                 "Глава {} из {} · стр. {}/{} · {}%",
@@ -265,8 +283,125 @@ impl App {
                 ui.set_matches(strings(vec![]));
                 ui.set_section(4);
                 self.sync_reader(ui);
+                features::push_extras(self);
             }
         }
+    }
+    fn downloaded(&self, id: &str) -> bool {
+        id.starts_with("ext:")
+            || self.lib.legacy_v2.as_ref().unwrap_or(&serde_json::Value::Null)["state"]
+                ["folioDownloaded"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == id))
+    }
+    fn set_downloaded(&mut self, id: &str) -> Result<(), String> {
+        let env = self.lib.legacy_v2.get_or_insert_with(|| serde_json::json!({"state":{}}))
+            .as_object_mut().ok_or("Неверная оболочка данных")?;
+        let state = env.entry("state").or_insert_with(|| serde_json::json!({}))
+            .as_object_mut().ok_or("Неверный формат данных")?;
+        let list = state.entry("folioDownloaded").or_insert_with(|| serde_json::json!([]))
+            .as_array_mut().ok_or("Повреждён список офлайн-книг")?;
+        if !list.iter().any(|v| v == id) { list.push(id.into()); }
+        Ok(())
+    }
+    fn show_card(&mut self, ui: &AppWindow, id: &str) {
+        let Some(e) = entries(&self.lib).into_iter().find(|b| b.id == id) else { return };
+        self.card_id = Some(id.to_owned());
+        let progress = self.lib.progress.get(id);
+        let pct = progress.map(|p| (p.fraction * 100.).round() as i32).unwrap_or(0);
+        let chapter = progress.map(|p| p.pos.chapter + 1).unwrap_or(1);
+        ui.set_card_title(e.title.clone().into());
+        ui.set_card_cover(cover_image(&e.id));
+        ui.set_card_meta(if e.year == 0 {
+            format!("{} · {} гл.", e.author, e.chapters)
+        } else {
+            format!("{} · {} · {} · {} гл. · ~{} мин чтения{}", e.author, e.year, e.genre, e.chapters, e.minutes,
+                if e.alias.is_empty() { String::new() } else { format!("\n{}", e.alias) })
+        }.into());
+        // Opening lines as an honest preview instead of invented blurbs.
+        let preview = if let Some(b) = self.lib.imports.get(id) {
+            b.chapters.first().and_then(|c| c.paragraphs.first()).cloned().unwrap_or_default()
+        } else {
+            serde_json::from_str::<serde_json::Value>(book_json(id)).ok()
+                .and_then(|v| v["chapters"][0]["paragraphs"][0].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let preview: String = preview.chars().take(420).collect();
+        ui.set_card_desc(format!("Начало книги:\n{preview}…").into());
+        ui.set_card_progress(if pct > 0 {
+            format!("Вы на главе {chapter} из {} · {pct}%", e.chapters)
+        } else { "Ещё не начинали".into() }.into());
+        ui.set_card_starred(self.lib.favorites.contains(id));
+        let offline = self.downloaded(id);
+        ui.set_card_offline(if id.starts_with("ext:") {
+            "Скачана из онлайн-библиотеки · читается офлайн".into()
+        } else if offline {
+            "Встроена в приложение · читается без сети".into()
+        } else {
+            "Встроена в приложение · читается без сети".into()
+        });
+        ui.set_card_downloaded(true);
+        let _ = offline;
+        let minutes = if e.minutes > 0 { e.minutes } else {
+            self.lib.imports.get(id).map(|b| b.chapters.iter()
+                .flat_map(|ch| &ch.paragraphs)
+                .map(|p| p.split_whitespace().count()).sum::<usize>()
+                .div_ceil(190) as u32).unwrap_or(0)
+        };
+        let mut chips = Vec::new();
+        if e.year > 0 { chips.push(e.year.to_string()); }
+        if !e.genre.is_empty() { chips.push(e.genre.clone()); }
+        chips.push(format!("{} гл.", e.chapters));
+        if minutes > 0 { chips.push(format!("~{minutes} мин")); }
+        if e.lang == "en" {
+            // Сложность английского по выборке начала книги (эвристика).
+            let sample: String = if let Some(b) = self.lib.imports.get(id) {
+                b.chapters.iter().take(2)
+                    .flat_map(|c| c.paragraphs.iter().cloned())
+                    .collect::<Vec<_>>().join("\n\n")
+            } else {
+                serde_json::from_str::<serde_json::Value>(book_json(id)).ok()
+                    .and_then(|v| v["chapters"].as_array().map(|chs| chs.iter()
+                        .take(2).flat_map(|c| c["paragraphs"].as_array()
+                            .into_iter().flatten()
+                            .filter_map(|p| p.as_str().map(str::to_owned)))
+                        .collect::<Vec<_>>().join("\n\n")))
+                    .unwrap_or_default()
+            };
+            if let Some(level) = folio_reader_core::preferences::english_level(
+                &sample.chars().take(24000).collect::<String>()) {
+                chips.push(format!("англ. ~{level}"));
+            }
+        }
+        ui.set_card_chips(strings(chips));
+        ui.set_card_following(
+            folio_reader_core::study::followed_authors(&self.lib).contains(&e.author));
+        ui.set_card_deletable(id.starts_with("ext:"));
+        // Похожее: сначала тот же автор, затем тот же жанр и язык.
+        let all = entries(&self.lib);
+        let mut similar: Vec<Entry> = Vec::new();
+        for pass in 0..5 {
+            for x in &all {
+                if x.id == e.id || similar.iter().any(|y| y.id == x.id) {
+                    continue;
+                }
+                let hit = match pass {
+                    0 => x.author == e.author,
+                    1 => !e.genre.is_empty() && x.genre == e.genre
+                        && x.lang == e.lang,
+                    2 => !e.genre.is_empty() && x.genre == e.genre,
+                    3 => !e.lang.is_empty() && x.lang == e.lang,
+                    _ => true,
+                };
+                if hit { similar.push(x.clone()); }
+                if similar.len() >= 6 { break; }
+            }
+            if similar.len() >= 6 { break; }
+        }
+        self.similar_ids = similar.iter().map(|x| x.id.clone()).collect();
+        ui.set_card_similar(strings(similar.into_iter()
+            .map(|x| format!("{} · {}", x.title, x.author))));
+        ui.set_panel(18);
     }
     fn refresh(&mut self, ui: &AppWindow) {
         reader_prefs::configure(&self.lib, ui);
@@ -287,6 +422,8 @@ impl App {
                         "Только избранные" => self.lib.favorites.contains(&e.id),
                         "Русская" => e.lang == "ru",
                         "Зарубежная" => e.lang == "en",
+                        "Скачанные" => e.id.starts_with("ext:"),
+                        "Ещё не читал" => !self.lib.progress.contains_key(&e.id),
                         g => e.genre == g,
                     }
             });
@@ -295,6 +432,9 @@ impl App {
                 2 => es.sort_by_cached_key(|e| norm(&e.author)),
                 3 => es.sort_by_key(|e| e.minutes),
                 4 => es.sort_by_key(|e| std::cmp::Reverse(e.minutes)),
+                5 => es.sort_by_cached_key(|e| std::cmp::Reverse(
+                    (self.lib.progress.get(&e.id).map(|p| p.fraction)
+                        .unwrap_or_default() * 10000.) as i32)),
                 _ => es.sort_by_key(|e| !self.lib.imports.contains_key(&e.id)),
             }
         }
@@ -303,9 +443,10 @@ impl App {
             .into_iter()
             .map(|e| BookItem {
                 cover: cover_image(&e.id),
+                author: e.author.clone().into(),
                 title: e.title.into(),
                 meta: if e.year == 0 {
-                    e.author.clone()
+                    if e.id.starts_with("ext:") { format!("{} · офлайн", e.author) } else { e.author.clone() }
                 } else {
                     format!(
                         "{} · {} · {} · {} гл.",
@@ -323,6 +464,20 @@ impl App {
                     .round() as i32,
             })
             .collect();
+        let grid: Vec<BookRow> = rows.chunks(3).map(|c| {
+            let blank = || BookItem { title: "".into(), author: "".into(), meta: "".into(), cover: cover_image(""), progress: 0 };
+            BookRow {
+                n: c.len() as i32,
+                a: c.first().cloned().unwrap_or_else(blank),
+                b: c.get(1).cloned().unwrap_or_else(blank),
+                c: c.get(2).cloned().unwrap_or_else(blank),
+            }
+        }).collect();
+        ui.set_result_count(rows.len() as i32);
+        ui.set_recents(strings(folio_reader_core::study::recent_searches(&self.lib)));
+        ui.set_remind_goal(folio_reader_core::study::reminder(&self.lib, false));
+        ui.set_remind_quote(folio_reader_core::study::reminder(&self.lib, true));
+        ui.set_grid_rows(ModelRc::from(Rc::new(VecModel::from(grid))));
         ui.set_books(ModelRc::from(Rc::new(VecModel::from(rows))));
         ui.set_marks(strings(self.lib.marks.iter().map(|m| {
             format!(
@@ -348,16 +503,65 @@ impl App {
             )
             .into(),
         );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let b = &BOOKS[(now / 86400 % BOOKS.len() as u64) as usize];
-        ui.set_daily(format!("Книга дня · {}", b.title).into());
+        // Книга дня — по локальной дате, а не по UTC-суткам.
+        let today = chrono::Local::now().date_naive();
+        use chrono::Datelike;
+        let b = &BOOKS[(today.year() as usize * 366 + today.ordinal() as usize)
+            % BOOKS.len()];
+        ui.set_daily(b.title.into());
+        ui.set_daily_author(b.author.into());
+        ui.set_daily_meta(format!("{} · ~{} мин", b.author, b.minutes).into());
+        ui.set_shelf_total(all.len() as i32);
+        ui.set_shelf_opened(self.lib.progress.len() as i32);
+        ui.set_shelf_finished(self.lib.finished.len() as i32);
+        ui.set_daily_cover(cover_image(b.id));
+        let recent = self.lib.progress.iter().max_by_key(|(_, p)| p.last);
+        self.continue_id = recent.map(|(id, _)| id.clone());
+        match recent {
+            Some((id, p)) => {
+                let e = all.iter().find(|e| &e.id == id);
+                let title = e.map(|e| e.title.as_str()).unwrap_or(id);
+                let chapters = e.map(|e| e.chapters).unwrap_or(0);
+                ui.set_continue_title(title.into());
+                ui.set_continue_author(
+                    e.map(|e| e.author.as_str()).unwrap_or("").into());
+                ui.set_continue_cover(cover_image(id));
+                ui.set_continue_pct((p.fraction * 100.).round() as i32);
+                ui.set_continue_meta(format!("Глава {}/{}",
+                    p.pos.chapter + 1, chapters).into());
+                ui.set_continue_label(format!("Продолжить: {title}").into());
+            }
+            None => {
+                ui.set_continue_author("".into());
+                ui.set_continue_title("".into());
+                ui.set_continue_label("".into());
+            }
+        }
+        let ext = self.lib.imports.keys().filter(|id| id.starts_with("ext:")).count();
+        let cache_bytes: u64 = self.store.as_ref().and_then(|s| s.dir())
+            .map(|d| std::fs::read_dir(d.join("translations")).map(|rd| rd.flatten()
+                .filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0))
+            .unwrap_or(0);
+        ui.set_offline_info(format!(
+            "Офлайн: 15 встроенных книг · скачано из библиотек: {ext} · кэш переводов: {} КБ",
+            cache_bytes / 1024
+        ).into());
+        ui.set_offline_mode(features::offline_mode(&self.lib));
+        ui.set_autobackup_label(features::autobackup_label(self).into());
         ui.set_font_size_px(self.lib.settings.font.into());
         ui.set_edge(self.lib.settings.margin.into());
         ui.set_serif(self.lib.settings.serif);
-        ui.set_theme_idx(self.lib.settings.theme.into());
+        // Тема по времени перекрывает ручную, пока включена; акцент и
+        // движение — из тех же settings, что переживают облако и бэкап.
+        use chrono::Timelike;
+        let hour = chrono::Local::now().hour();
+        use folio_reader_core::preferences as pref;
+        ui.set_theme_idx(pref::effective_theme(
+            self.lib.settings.theme, pref::theme_auto(&self.lib), hour).into());
+        ui.set_theme_auto(pref::theme_auto(&self.lib));
+        ui.set_accent_idx(pref::accent(&self.lib).into());
+        ui.set_motion(pref::motion(&self.lib));
+        ui.set_greeting(pref::greeting(hour).into());
     }
 }
 pub fn run() {
@@ -387,14 +591,24 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
         genre: 0,
         sort: 0,
         result_pos: vec![],
+        result_books: vec![],
+        similar_ids: vec![],
+        quote_query: String::new(),
+        quote_indices: vec![],
         row_ids: vec![],
         last_tab: 0,
+        continue_id: None,
+        card_id: None,
     }));
     app.borrow_mut().refresh(&ui);
+    features::maybe_autobackup(&app.borrow());
+    ui.set_onboard(folio_reader_core::preferences::needs_onboarding(
+        &app.borrow().lib));
     study_ui::connect(&ui, app.clone());
     reader_prefs::connect(&ui, app.clone());
     catalog_ui::connect(&ui, app.clone());
     cloud_ui::connect(&ui, app.clone());
+    features::connect(&ui, app.clone());
     #[cfg(target_os = "android")]
     {
         let weak = ui.as_weak();
@@ -431,16 +645,63 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
     });
     callback!(on_pick, |a, u, i| {
         if let Some(id) = a.row_ids.get(i as usize).cloned() {
+            a.show_card(&u, &id)
+        }
+    });
+    callback!(on_open_continue, |a, u| {
+        if let Some(id) = a.continue_id.clone() {
             u.set_panel(0);
             a.open(&u, &id, None)
         }
     });
+    callback!(on_card_read, |a, u| {
+        if let Some(id) = a.card_id.clone() {
+            u.set_panel(0);
+            a.open(&u, &id, None)
+        }
+    });
+    callback!(on_card_author, |a, u| {
+        if let Some(id) = a.card_id.clone() {
+            if let Some(e) = entries(&a.lib).into_iter().find(|e| e.id == id) {
+                a.query = e.author.clone();
+                a.genre = 0;
+                a.sort = 2;
+                a.reader = None;
+                a.last_tab = 1;
+                u.set_origin_tab(1);
+                u.set_section(1);
+                u.set_panel(0);
+                u.set_query(e.author.into());
+                a.refresh(&u);
+            }
+        }
+    });
+    callback!(on_card_star, |a, u| {
+        if let Some(id) = a.card_id.clone() {
+            if !a.lib.favorites.remove(&id) {
+                a.lib.favorites.insert(id.clone());
+            }
+            a.persist(&u);
+            a.show_card(&u, &id);
+        }
+    });
+    callback!(on_card_download, |a, u| {
+        if let Some(id) = a.card_id.clone() {
+            match a.set_downloaded(&id) {
+                Ok(()) => {
+                    a.persist(&u);
+                    a.show_card(&u, &id);
+                    u.set_status("Книга уже доступна офлайн".into());
+                }
+                Err(e) => u.set_status(e.into()),
+            }
+        }
+    });
     callback!(on_open_day, |a, u| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let id = BOOKS[(now / 86400 % BOOKS.len() as u64) as usize].id;
+        let today = chrono::Local::now().date_naive();
+        use chrono::Datelike;
+        let id = BOOKS[(today.year() as usize * 366 + today.ordinal() as usize)
+            % BOOKS.len()].id;
         u.set_panel(0);
         a.open(&u, id, None)
     });
@@ -474,11 +735,99 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
     });
     callback!(on_pick_hit, |a, u, i| {
         if let Some(pos) = a.result_pos.get(i as usize).copied() {
-            if let Some(r) = a.reader.as_mut() {
+            if u.get_panel() == 19 {
+                if let Some(id) = a.result_books.get(i as usize).cloned() {
+                    u.set_panel(0);
+                    a.open(&u, &id, Some(pos));
+                }
+            } else if let Some(r) = a.reader.as_mut() {
                 r.seek(pos);
                 u.set_panel(0);
                 a.sync_reader(&u)
             }
+        }
+    });
+    callback!(on_find_all, |a, u, q| {
+        // Полнотекстовый поиск по всем книгам, как в обычной версии.
+        let query = q.trim().to_owned();
+        if query.chars().count() < 2 {
+            u.set_status("Введите хотя бы два символа".into());
+            return;
+        }
+        let mut labels = Vec::new();
+        let mut positions = Vec::new();
+        let mut books = Vec::new();
+        for e in entries(&a.lib) {
+            if labels.len() >= 50 { break; }
+            let doc = if let Some(b) = a.lib.imports.get(&e.id) {
+                Some(Document { chapters: b.chapters.clone() })
+            } else {
+                serde_json::from_str::<Document>(book_json(&e.id)).ok()
+            };
+            let Some(doc) = doc else { continue };
+            if let Ok(r) = Reader::from_document(&e.id, doc, Position::default()) {
+                for (pos, label) in r.find(&query).into_iter().take(5) {
+                    labels.push(format!("{} · {}", e.title, label));
+                    positions.push(pos);
+                    books.push(e.id.clone());
+                    if labels.len() >= 50 { break; }
+                }
+            }
+        }
+        a.result_pos = positions;
+        a.result_books = books;
+        u.set_matches(strings(labels));
+        u.set_panel(19);
+    });
+    callback!(on_remember_search, |a, u, q| {
+        if folio_reader_core::study::remember_search(&mut a.lib, &q).is_ok() {
+            a.persist(&u);
+            u.set_recents(strings(
+                folio_reader_core::study::recent_searches(&a.lib)));
+        }
+    });
+    callback!(on_card_follow, |a, u| {
+        if let Some(id) = a.card_id.clone() {
+            if let Some(e) = entries(&a.lib).into_iter().find(|e| e.id == id) {
+                match folio_reader_core::study::toggle_follow(&mut a.lib, &e.author) {
+                    Ok(on) => {
+                        a.persist(&u);
+                        u.set_card_following(on);
+                        u.set_status(if on {
+                            format!("Подписка на автора: {}", e.author)
+                        } else {
+                            format!("Подписка снята: {}", e.author)
+                        }.into());
+                    }
+                    Err(e) => u.set_status(e.into()),
+                }
+            }
+        }
+    });
+    callback!(on_card_delete, |a, u| {
+        if let Some(id) = a.card_id.clone() {
+            if id.starts_with("ext:") && a.lib.imports.remove(&id).is_some() {
+                if let Some(metas) = a.lib.legacy_v2.as_mut()
+                    .and_then(|v| v.get_mut("extBooks"))
+                    .and_then(|v| v.as_array_mut())
+                {
+                    metas.retain(|m| m["id"].as_str() != Some(id.as_str()));
+                }
+                a.lib.progress.remove(&id);
+                a.lib.favorites.remove(&id);
+                a.lib.finished.remove(&id);
+                a.lib.marks.retain(|m| m.id != id);
+                if let Some(store) = &mut a.store { store.books_changed(); }
+                a.persist(&u);
+                u.set_panel(0);
+                a.refresh(&u);
+                u.set_status("Скачанная книга удалена".into());
+            }
+        }
+    });
+    callback!(on_pick_similar, |a, u, i| {
+        if let Some(id) = a.similar_ids.get(i as usize).cloned() {
+            a.show_card(&u, &id);
         }
     });
     callback!(on_toggle_mark, |a, u, note| {
@@ -512,26 +861,15 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
     });
     callback!(on_prefs, |a, u, font, theme, serif, edge| {
         a.lib.settings.font = font.clamp(12, 36) as u8;
-        a.lib.settings.theme = theme.clamp(0, 2) as u8;
+        // Шрифт/поля зовут prefs с эффективной темой: при авто-теме ручную
+        // тему не трогаем, иначе смена шрифта ломала бы авто-режим.
+        if !folio_reader_core::preferences::theme_auto(&a.lib) {
+            a.lib.settings.theme = theme.clamp(0, 2) as u8;
+        }
         a.lib.settings.serif = serif;
         a.lib.settings.margin = edge.clamp(4, 32) as u8;
         a.persist(&u);
         a.refresh(&u)
-    });
-    callback!(on_add_book, |a, u, title, txt| {
-        match a.lib.import_txt(&title, &txt) {
-            Ok(id) => {
-                if let Some(store) = &mut a.store {
-                    store.books_changed();
-                }
-                a.persist(&u);
-                u.set_import_title("".into());
-                u.set_input_text("".into());
-                u.set_panel(0);
-                a.open(&u, &id, None)
-            }
-            Err(e) => u.set_status(e.into()),
-        }
     });
     callback!(on_backup, |a, u, legacy| {
         match if legacy {
@@ -571,6 +909,63 @@ fn make_window(path: Option<PathBuf>) -> AppWindow {
             Err(e) => u.set_status(format!("Копия не принята: {e}").into()),
         }
     });
+    callback!(on_theme_set, |a, u, theme| {
+        // Явный выбор темы выключает авто-тему, иначе выбор «не срабатывал» бы.
+        let _ = folio_reader_core::preferences::set_theme_auto(&mut a.lib, false);
+        a.lib.settings.theme = theme.clamp(0, 2) as u8;
+        a.persist(&u);
+        a.refresh(&u);
+    });
+    callback!(on_accent_set, |a, u, v| {
+        if let Ok(v) = u8::try_from(v) {
+            match folio_reader_core::preferences::set_accent(&mut a.lib, v) {
+                Ok(()) => { a.persist(&u); a.refresh(&u); }
+                Err(e) => u.set_status(e.into()),
+            }
+        }
+    });
+    callback!(on_theme_auto_toggle, |a, u| {
+        let on = !folio_reader_core::preferences::theme_auto(&a.lib);
+        match folio_reader_core::preferences::set_theme_auto(&mut a.lib, on) {
+            Ok(()) => { a.persist(&u); a.refresh(&u);
+                u.set_status(if on {
+                    "Тема по времени: светлая с 7 до 20, тёмная ночью"
+                } else { "Тема по времени выключена" }.into()); }
+            Err(e) => u.set_status(e.into()),
+        }
+    });
+    callback!(on_motion_toggle, |a, u| {
+        let on = !folio_reader_core::preferences::motion(&a.lib);
+        match folio_reader_core::preferences::set_motion(&mut a.lib, on) {
+            Ok(()) => { a.persist(&u); a.refresh(&u); }
+            Err(e) => u.set_status(e.into()),
+        }
+    });
+    callback!(on_theme_tick, |a, u| {
+        // Раз в минуту: тема по времени и приветствие не отстают от часов.
+        a.refresh(&u);
+    });
+    callback!(on_onboard_done, |a, u, dest| {
+        let _ = folio_reader_core::preferences::set_onboarded(&mut a.lib);
+        a.persist(&u);
+        u.set_onboard(false);
+        if dest == 1 {
+            a.reader = None; a.last_tab = 1;
+            u.set_origin_tab(1); u.set_section(1); u.set_panel(0);
+            a.refresh(&u);
+        } else {
+            let today = chrono::Local::now().date_naive();
+            use chrono::Datelike;
+            let id = BOOKS[(today.year() as usize * 366 + today.ordinal() as usize)
+                % BOOKS.len()].id;
+            u.set_panel(0);
+            a.open(&u, id, None);
+        }
+    });
+    callback!(on_onboard_show, |a, u| {
+        let _ = a;
+        u.set_onboard(true);
+    });
     ui
 }
 
@@ -584,16 +979,35 @@ mod interaction {
         let dir = std::env::temp_dir().join(format!("folio-ui-{}", std::process::id()));
         let file = dir.join("state.json");
         let u = make_window(Some(file.clone()));
+        assert!(u.get_onboard());
+        u.invoke_onboard_done(1);
+        assert!(!u.get_onboard());
+        assert_eq!(u.get_section(), 1);
+        u.invoke_nav(0);
         assert_eq!(u.get_books().row_count(), 0);
         u.invoke_nav(1);
         assert_eq!(u.get_books().row_count(), 15);
         u.invoke_filter("Алиса".into(), 0, 1);
         assert_eq!(u.get_books().row_count(), 1);
         u.invoke_pick(0);
+        assert_eq!(u.get_panel(), 18);
+        assert!(!u.get_card_title().is_empty());
+        assert!(u.get_card_similar().row_count() > 0);
+        u.invoke_card_author();
+        assert_eq!(u.get_section(), 1);
+        assert!(u.get_books().row_count() >= 1);
+        u.invoke_pick(0);
+        u.invoke_card_read();
         assert_eq!(u.get_section(), 4);
         assert_eq!(u.get_chapter_names().row_count(), 12);
         u.invoke_chapter(5);
         assert_eq!(u.get_chapter_index(), 5);
+        assert!(u.get_reader_eta().contains("До конца главы"));
+        u.invoke_seek_chapter(0.5);
+        assert!(u.get_chapter_pct() >= 40);
+        u.invoke_chapter(5);
+        u.invoke_chapter_note_save("кролик опаздывает".into());
+        assert_eq!(u.get_chapter_note(), "кролик опаздывает");
         let text = u.get_page_text();
         u.invoke_toggle_mark("домик".into());
         u.invoke_toggle_star();
@@ -603,17 +1017,29 @@ mod interaction {
         assert_eq!(u.get_chapter_index(), 5);
         assert_eq!(u.get_page_text(), text);
         u.invoke_nav(3);
+        u.invoke_accent_set(2);
+        assert_eq!(u.get_accent_idx(), 2);
+        u.invoke_theme_auto_toggle();
+        assert!(u.get_theme_auto());
         u.invoke_prefs(25, 2, true, 20);
-        u.invoke_add_book("Записная книжка".into(), "Вступление\nВторой абзац".into());
-        assert_eq!(u.get_title_text(), "Записная книжка");
-        u.invoke_find("ВТОРОЙ".into());
-        assert_eq!(u.get_matches().row_count(), 1);
+        assert!(u.get_theme_auto());
+        u.invoke_theme_set(2);
+        assert!(!u.get_theme_auto());
+        assert_eq!(u.get_theme_idx(), 2);
+        u.invoke_find_all("Гуров".into());
+        assert_eq!(u.get_panel(), 19);
+        assert!(u.get_matches().row_count() >= 1);
         u.invoke_pick_hit(0);
-        assert!(u.get_page_text().contains("абзац"));
+        assert_eq!(u.get_section(), 4);
+        u.invoke_remember_search("Гуров".into());
+        assert_eq!(u.get_recents().row_count(), 1);
         drop(u);
         let restored = make_window(Some(file.clone()));
         assert_eq!(restored.get_font_size_px(), 25);
         assert_eq!(restored.get_theme_idx(), 2);
+        assert_eq!(restored.get_accent_idx(), 2);
+        assert!(!restored.get_onboard());
+        assert!(!restored.get_continue_label().is_empty());
         restored.invoke_nav(2);
         restored.invoke_pick_mark(0);
         assert_eq!(restored.get_note(), "домик");
@@ -642,6 +1068,8 @@ mod frame_tests {
         u.show().unwrap();
         u.window().set_size(slint::PhysicalSize::new(393, 800));
         let frame = |name: &str| {
+            i_slint_backend_testing::mock_elapsed_time(
+                std::time::Duration::from_millis(400));
             slint::platform::update_timers_and_animations();
             let img = u.window().take_snapshot().unwrap();
             assert_eq!((img.width(), img.height()), (393, 800));
@@ -668,15 +1096,49 @@ mod frame_tests {
                 .map(|p| [p.r, p.g, p.b])
                 .collect::<Vec<_>>()
         };
+        frame("onboarding");
+        u.invoke_onboard_done(1);
+        u.invoke_nav(0);
+        frame("shelf");
+        u.invoke_nav(2);
+        frame("marks");
+        u.invoke_show_study(5);
+        frame("collections");
+        u.invoke_show_study(7);
+        frame("quotes");
+        u.invoke_show_study(10);
+        frame("stats");
+        u.set_panel(0);
+        u.invoke_nav(3);
+        frame("settings");
+        u.set_panel(17);
+        frame("cloud");
+        u.set_panel(13);
+        frame("reader-prefs");
+        u.set_panel(0);
         u.invoke_nav(1);
         let a = frame("catalog");
+        u.set_panel(12);
+        u.set_online_busy(true);
+        frame("loading");
+        u.set_online_busy(false);
+        frame("online");
+        u.set_panel(0);
         u.invoke_pick(0);
+        frame("card");
+        u.invoke_card_read();
         let b = frame("reader");
+        u.set_panel(20);
+        frame("chapters");
+        u.set_panel(0);
         assert!(a.iter().zip(&b).filter(|(l, r)| l != r).count() > 3000);
+        u.invoke_nav(0);
+        frame("shelf-continue");
         u.invoke_nav(3);
         u.invoke_prefs(24, 1, true, 16);
         u.invoke_nav(0);
         u.invoke_pick(0);
+        u.invoke_card_read();
         let c = frame("reader-light");
         assert!(b.iter().zip(c).filter(|(l, r)| *l != r).count() > 20000);
         u.hide().unwrap();
